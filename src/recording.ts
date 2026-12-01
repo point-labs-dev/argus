@@ -223,6 +223,7 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
   private readonly processes = new Map<number, ChildProcess>();
   private readonly fragmentMono = new Map<number, FragmentSpan>();
   private readonly spanRecId = new Map<number, string>();
+  private readonly lastPacketMono = new Map<number, number>();
   private readonly ffmpegPath: string;
   private readonly verbose: boolean;
   private readonly spawnFn: typeof spawn;
@@ -317,6 +318,8 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
           }
         }
         const isLast = !segment.isInit && !this.motionDetected;
+        const sentMono = stampMono();
+        if (sentMono !== undefined) this.lastPacketMono.set(streamId, sentMono);
         yield { data: segment.data, isLast };
         if (isLast) return;
       }
@@ -328,6 +331,17 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
       this.processes.delete(streamId);
       this.fragmentMono.delete(streamId);
     }
+  }
+
+  /** hap-nodejs calls this when the hub ACKs endOfStream; that ACK is the normal close and frees HAP's recording slot. */
+  public acknowledgeStream(streamId: number): void {
+    const lastPacket = this.lastPacketMono.get(streamId);
+    const mono = stampMono();
+    emitTelemetry(this.cameraName, "hksv_recording_ack", {
+      streamId,
+      ...(lastPacket !== undefined && mono !== undefined ? { sinceLastPacketMs: mono - lastPacket } : {}),
+    });
+    this.closeRecordingStream(streamId, "NORMAL");
   }
 
   public closeRecordingStream(streamId: number, reason: unknown): void {
@@ -344,6 +358,7 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
       else emitSpan(this.cameraName, "hksv_span_close", { streamId });
       this.fragmentMono.delete(streamId);
       this.spanRecId.delete(streamId);
+      this.lastPacketMono.delete(streamId);
     }
   }
 }

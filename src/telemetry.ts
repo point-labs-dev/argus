@@ -21,6 +21,7 @@ export type TelemetryEventType =
   | "hksv_first_fragment"
   | "hksv_recording_stop"
   | "hksv_recording_close"
+  | "hksv_recording_ack"
   | "hksv_recording_active";
 
 export interface TelemetryEvent {
