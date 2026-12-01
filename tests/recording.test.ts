@@ -448,7 +448,7 @@ describe("HAP recording stream close", () => {
     );
   }
 
-  it("ends a motion clip with endOfStream and no missing-isLast warning", async () => {
+  it("ends a motion clip with endOfStream, no missing-isLast warning, and logs the hub ACK", async () => {
     const { stdout, proc, spawnFn } = fakeFfmpeg();
     const handle = garageAccessory(spawnFn);
     const management = handle.delegate.controller?.recordingManagement as unknown as {
@@ -479,10 +479,16 @@ describe("HAP recording stream close", () => {
       stdout.write(mediaFragment(2));
       await vi.waitFor(() => expect(connection.data.at(-1)?.endOfStream).toBe(true));
       await vi.waitFor(() => expect(proc.kill).toHaveBeenCalledWith("SIGKILL"));
-      connection.hub("ack", { streamId: 1, endOfStream: true });
+      const acked = withTelemetry(() => connection.hub("ack", { streamId: 1, endOfStream: true }))
+        .map((line) => JSON.parse(line.slice(line.indexOf("{"))) as { event: string; metadata?: Record<string, unknown> });
 
       expect(connection.data.map((event) => event.endOfStream)).toEqual([false, false, true]);
       expect(warn.mock.calls.flat().join(" ")).not.toContain("without setting RecordingPacket.isLast");
+      expect(acked.map((line) => line.event)).toEqual(["hksv_recording_ack", "hksv_recording_close", "hksv_span_close"]);
+      expect(acked[0]?.metadata?.streamId).toBe(1);
+      expect(acked[0]?.metadata?.sinceLastPacketMs).toBeTypeOf("number");
+      expect(acked[0]?.metadata?.sinceLastPacketMs).toBeGreaterThanOrEqual(0);
+      expect(acked[1]?.metadata).toEqual({ streamId: 1, reason: "NORMAL" });
     } finally {
       connection.emit("closed");
       warn.mockRestore();
