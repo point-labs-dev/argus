@@ -14,11 +14,13 @@ import {
 /*
 Acceptance criteria:
 
-- On realtime synthetic A/V, the median time from the recording spawn to the
-  first media fragment is under 2000ms. The same input with a 4s first
-  interval measured 4220ms.
-- The next fragment still arrives about one negotiated 4000ms fragment later.
-- Each of those fragments starts on an IDR, carries H.264 and AAC, and decodes.
+- On realtime synthetic A/V, every media fragment holds one negotiated 4000ms
+  of video and starts on an IDR.
+- The first media fragment is yielded when ffmpeg closes it, about one fragment
+  after spawn. Holding a fragment back put it near 8s.
+- The first fragment that completes after motion clears is the last packet,
+  with isLast true. Every earlier packet has isLast false.
+- Each fragment carries H.264 and AAC and decodes.
 - The offered fragment length stays 4000 and prebufferLength stays at least 4000.
 - Firmware stays 1.3.16. A 4:3 1920x1080 recording still uses the pad filter.
 - scripts/recording-first-fragment.mjs prints n, p50, and p90 for that metric
@@ -54,28 +56,13 @@ function syntheticSpawn(bin: string, args: readonly string[], opts: Parameters<t
   return spawn(bin, patched, opts);
 }
 
-function percentile(samples: number[], p: number): number {
-  const sorted = [...samples].sort((a, b) => a - b);
-  const rank = (p / 100) * (sorted.length - 1);
-  const lo = Math.floor(rank);
-  const hi = Math.ceil(rank);
-  const low = sorted[lo];
-  const high = sorted[hi];
-  if (low === undefined || high === undefined) throw new Error("empty samples");
-  if (lo === hi) return low;
-  const weight = rank - lo;
-  return low * (1 - weight) + high * weight;
-}
-
 interface Captured {
-  firstMs: number;
-  secondMs: number | undefined;
   init: Buffer;
-  first: Buffer;
-  second: Buffer | undefined;
+  initIsLast: boolean;
+  fragments: Array<{ data: Buffer; atMs: number; isLast: boolean }>;
 }
 
-async function capture(stopAt: 1 | 2): Promise<Captured> {
+async function captureUntilMotionClears(clearAfter: number): Promise<Captured> {
   const delegate = new ArgusRecordingDelegate("harness", "rtsp://unused", {
     spawnFn: syntheticSpawn as typeof spawn,
     verbose: false,
@@ -84,26 +71,33 @@ async function capture(stopAt: 1 | 2): Promise<Captured> {
   delegate.updateRecordingConfiguration(recordingConfig());
   const started = performance.now();
   let init: Buffer | undefined;
-  let first: Buffer | undefined;
-  let second: Buffer | undefined;
-  let firstMs = 0;
-  let secondMs: number | undefined;
+  let initIsLast = false;
+  const fragments: Captured["fragments"] = [];
   for await (const packet of delegate.handleRecordingStreamRequest(1)) {
-    const head = packet.data.toString("ascii", 4, 8);
-    const elapsed = performance.now() - started;
-    if (head === "ftyp" && init === undefined) init = packet.data;
-    if (head === "moof" && first === undefined) {
-      first = packet.data;
-      firstMs = elapsed;
-      if (stopAt === 1) break;
-    } else if (head === "moof" && second === undefined) {
-      second = packet.data;
-      secondMs = elapsed;
-      break;
+    if (packet.data.toString("ascii", 4, 8) === "ftyp") {
+      init = packet.data;
+      initIsLast = packet.isLast;
+      continue;
     }
+    fragments.push({ data: packet.data, atMs: performance.now() - started, isLast: packet.isLast });
+    if (fragments.length === clearAfter) delegate.updateMotionDetected(false);
+    if (fragments.length > clearAfter + 1) break;
   }
-  if (init === undefined || first === undefined) throw new Error("ffmpeg produced no media fragment");
-  return { firstMs, secondMs, init, first, second };
+  if (init === undefined) throw new Error("ffmpeg produced no init segment");
+  return { init, initIsLast, fragments };
+}
+
+function videoFrameCount(file: string): number {
+  const result = spawnSync("ffprobe", [
+    "-v", "error",
+    "-select_streams", "v:0",
+    "-count_packets",
+    "-show_entries", "stream=nb_read_packets",
+    "-of", "csv=p=0",
+    file,
+  ], { encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  return Number(result.stdout.trim());
 }
 
 function writeFragment(dir: string, name: string, init: Buffer, media: Buffer): string {
@@ -154,32 +148,36 @@ describe("recording first fragment", () => {
     for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   });
 
-  it("cuts spawn-to-first-fragment on synthetic input and keeps later fragments valid", async () => {
-    const samples: number[] = [];
-    for (let i = 0; i < 4; i += 1) samples.push((await capture(1)).firstMs);
-    const held = await capture(2);
-    samples.push(held.firstMs);
-    const median = percentile(samples, 50);
-    expect(median).toBeGreaterThan(900);
-    expect(median).toBeLessThan(2000);
-    expect(held.secondMs).toBeDefined();
-    const gap = (held.secondMs ?? 0) - held.firstMs;
-    expect(gap).toBeGreaterThan(3500);
-    expect(gap).toBeLessThan(4800);
+  it("yields equal IDR fragments without a hold-back and ends on the fragment after motion clears", async () => {
+    const session = await captureUntilMotionClears(2);
+    expect(session.initIsLast).toBe(false);
+    expect(session.fragments.map((fragment) => fragment.isLast)).toEqual([false, false, true]);
+
+    const [first, second, third] = session.fragments;
+    if (!first || !second || !third) throw new Error("expected three media fragments");
+    expect(first.atMs).toBeGreaterThan(3500);
+    expect(first.atMs).toBeLessThan(6000);
+    for (const gap of [second.atMs - first.atMs, third.atMs - second.atMs]) {
+      expect(gap).toBeGreaterThan(3500);
+      expect(gap).toBeLessThan(4800);
+    }
 
     const directory = mkdtempSync(join(tmpdir(), "argus-first-fragment-"));
     directories.push(directory);
-    const firstFile = writeFragment(directory, "first.mp4", held.init, held.first);
-    const secondFile = writeFragment(directory, "second.mp4", held.init, held.second ?? Buffer.alloc(0));
-    for (const file of [firstFile, secondFile]) {
+    const files = session.fragments.map((fragment, index) =>
+      writeFragment(directory, `fragment-${index}.mp4`, session.init, fragment.data));
+    expect(files.map((file) => videoFrameCount(file))).toEqual([120, 120, 120]);
+    const starts = files.map((file) => {
       expect(codecs(file)).toEqual(["h264", "aac"]);
       const frame = firstVideoFrame(file);
       expect(frame.key).toBe(true);
       expect(frame.pict).toBe("I");
       decodes(file);
-    }
-    expect(firstVideoFrame(secondFile).pts).toBeGreaterThan(0.8);
-    expect(firstVideoFrame(secondFile).pts).toBeLessThan(1.4);
+      return frame.pts;
+    });
+    const [start0 = 0, start1 = 0, start2 = 0] = starts;
+    expect(start1 - start0).toBeCloseTo(4, 2);
+    expect(start2 - start1).toBeCloseTo(4, 2);
   }, 40_000);
 
   it("leaves the recording offer, firmware, and 4:3 pad alone", () => {
@@ -195,7 +193,7 @@ describe("recording first fragment", () => {
       "4:3",
     );
     expect(args[args.indexOf("-vf") + 1]).toBe(PAD_1920);
-    expect(args.join(" ")).toContain("expr:gte(t,if(eq(n_forced,0),0,1+(n_forced-1)*4))");
+    expect(args.join(" ")).toContain("-force_key_frames expr:gte(t,n_forced*4)");
   });
 });
 
