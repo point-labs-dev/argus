@@ -145,7 +145,7 @@ export async function startArgusServer(
         process.env.ARGUS_LIVE_COPY === "1" && liveResolution ? "copy" : "transcode";
       const hardwareDecode = mainStreamUrl ? liveHardwareDecode() : undefined;
       const fullScreenSource = mainStreamUrl
-        ? `main above ${subServesUpTo(liveResolution?.width)} wide, ${hardwareDecode ?? "software"} decode`
+        ? `main above ${subServesUpTo(liveResolution?.width)} wide, ${hardwareDecode ? "VideoToolbox decode above 2560x1920" : "software decode"}`
         : "sub";
       process.stdout.write(
         `[argus ${camera.name}] live mode: ${videoMode}${videoMode === "transcode" ? ` (full-screen source: ${fullScreenSource})` : ""}\n`,

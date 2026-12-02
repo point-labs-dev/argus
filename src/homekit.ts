@@ -85,7 +85,7 @@ import type { CameraAspect, CameraConfig } from "./config.js";
 import { prepareAnswer } from "./homekit/prepare-answer.js";
 import { ArgusRecordingDelegate, buildRecordingOptions } from "./recording.js";
 import { buildLiveVideoFilter } from "./video-filter.js";
-import type { SnapshotCache, SnapshotProfile } from "./snapshot-cache.js";
+import { parseJpegDimensions, type SnapshotCache, type SnapshotProfile } from "./snapshot-cache.js";
 import { emitSpan, emitTelemetry } from "./telemetry.js";
 import { emitTiming } from "./timing.js";
 import type { MotionEdge } from "./motion.js";
@@ -318,10 +318,11 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   // Decode. A sub is small H.264 and decodes in software with low_delay.
   // Front L and Front R mains are 4512x2512 HEVC at 25 fps. In software on the
   // Mini they decoded about 11 pictures a second (12/1 field log), so on the
-  // Mac a MAIN session decodes on VideoToolbox (see liveHardwareDecode).
-  // VideoToolbox decode sessions are a finite pool: on 2026-06-12 a grid of six
-  // MAIN sessions plus HKSV starved it, and ffmpeg falls back to software only
-  // when the device fails to open. Tiles now stay on the sub, and the delegate
+  // Mac mains that size decode on VideoToolbox (see liveHardwareDecode and
+  // SOFTWARE_DECODE_MAX_MAIN_PIXELS). VideoToolbox decode sessions are a
+  // finite pool: on 2026-06-12 an Apple TV grid of six MAIN sessions plus HKSV
+  // starved it. ffmpeg itself falls back to software only when the session
+  // fails to open, and then still decodes on one thread, so the delegate
   // respawns a failed VideoToolbox session in software. Software MAIN decode
   // drops low_delay, which turns off HEVC frame threading and, on a stream
   // without WPP, pins the decode to one core.
@@ -522,6 +523,12 @@ export const HW_DECODE_FIRST_FRAME_MS = 6000;
 export const HW_DECODE_STALL_MS = 3000;
 /** After a fallback, the camera's MAIN sessions start in software this long. */
 export const HW_DECODE_COOLDOWN_MS = 10 * 60 * 1000;
+/**
+ * Software decode of a 2560x1920 main measured about 0.3 core (2026-06-12).
+ * Only larger mains take a VideoToolbox session: the pool is finite, and an
+ * Apple TV grid puts six cameras on MAIN at once.
+ */
+export const SOFTWARE_DECODE_MAX_MAIN_PIXELS = 2560 * 1920;
 
 /** MAIN sessions decode on VideoToolbox on macOS. ARGUS_LIVE_HWDECODE=0 keeps them in software. */
 export function liveHardwareDecode(
@@ -570,8 +577,9 @@ export interface StreamingDelegateOptions {
   spawnFn?: typeof spawn;
   aspect: CameraAspect;
   /**
-   * Decode MAIN sessions on VideoToolbox. Serve sets it from liveHardwareDecode.
-   * A session that exits or stalls on it respawns with software decode.
+   * Decode MAIN sessions above SOFTWARE_DECODE_MAX_MAIN_PIXELS on VideoToolbox.
+   * Serve sets it from liveHardwareDecode. A session that fails to open, exits
+   * or stalls on it respawns with software decode.
    */
   hardwareDecode?: "videotoolbox";
 }
@@ -1119,11 +1127,18 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (this.endSession(sessionID)) this.notifyHomeKit(sessionID);
   }
 
-  /** Grant VideoToolbox to a MAIN input unless a recent fallback on this camera withdrew it. */
+  /**
+   * Grant VideoToolbox to a MAIN input whose polled still is larger than
+   * software decode keeps up with, unless a recent fallback on this camera
+   * withdrew it.
+   */
   private withDecode(liveInput: LiveFfmpegInput): LiveFfmpegInput {
     const { hwDecode: _granted, ...software } = liveInput;
     if (liveInput.sourceTier !== "main" || this.hardwareDecode === undefined) return software;
     if (Date.now() < this.hardwareDecodeBlockedUntil) return software;
+    const still = this.snapshots.get(this.cameraName, "main");
+    const size = still && parseJpegDimensions(still.buffer);
+    if (!size || size.width * size.height <= SOFTWARE_DECODE_MAX_MAIN_PIXELS) return software;
     return { ...software, hwDecode: this.hardwareDecode };
   }
 
