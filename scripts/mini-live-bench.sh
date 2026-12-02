@@ -18,9 +18,11 @@ SCALE='-vf scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_b
 # libx264 as #60 encodes a sub and a smaller main. The concurrent full chain of
 # three of these failed the 1.20x bar on the Mini (2026-12-02).
 LIBX264='-c:v libx264 -preset faster -tune zerolatency -profile:v baseline -level 3.1 -pix_fmt yuv420p -b:v 2000k -maxrate 2000k -bufsize 4000k -bf 0 -g 120'
-# Live big-main encoder at 1280x720, 30 fps, level 3.1, asked 2000k.
+# Live big-main encoder for a 1280x720 session at 30 fps and asked 2000k.
+# Level is the HomeKit default, 4.0. r6c measured 3.1.
 # libx264EncodeArgs puts -vf between -r and -bf. This tail is that argv with -vf removed.
-LIVE_ENC='-c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -level 3.1 -pix_fmt yuv420p -color_range tv -r 30 -bf 0 -g 120 -keyint_min 60 -force_key_frames expr:eq(t,0)+gte(t,n_forced*2) -b:v 1600k -bufsize 400k -maxrate 1600k -bsf:v dump_extra=freq=keyframe'
+# VTDEC, including -flags low_delay, is passed before -i.
+LIVE_ENC='-c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -level 4.0 -pix_fmt yuv420p -color_range tv -r 30 -bf 0 -g 120 -keyint_min 60 -force_key_frames expr:eq(t,0)+gte(t,n_forced*2) -b:v 1600k -bufsize 400k -maxrate 1600k -bsf:v dump_extra=freq=keyframe'
 # Same integer fit as fitEvenInside. scale_vt has no aspect option.
 fit_even() {
   local sw=$1 sh=$2 bw=1280 bh=720 fw fh raw

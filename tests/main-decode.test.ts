@@ -38,7 +38,7 @@ import {
   type LiveFfmpegInput,
   SOFTWARE_DECODE_MAX_MAIN_PIXELS,
 } from "../src/homekit.js";
-import { MAIN_CLOCK_START, MAIN_KEYFRAME_GATE } from "../src/video-filter.js";
+import { fitEvenInside, MAIN_CLOCK_START, MAIN_KEYFRAME_GATE } from "../src/video-filter.js";
 import { SnapshotCache } from "../src/snapshot-cache.js";
 
 const MAIN_URL = "rtsp://127.0.0.1:8554/front-r";
@@ -773,8 +773,23 @@ describe("big-main libx264 chain", () => {
 
   it("copies the live encoder tail into the Mini bench", () => {
     const script = readFileSync(new URL("../scripts/mini-live-bench.sh", import.meta.url), "utf8");
-    const tail = encoderTail(bigMainArgs(FRONT_R_MAIN));
-    expect(script).toContain(tail);
+    const session = buildLiveFfmpegArgs(
+      liveInput({
+        sourceTier: "main",
+        hwDecode: "videotoolbox",
+        softwareEncode: "ultrafast",
+        sourceSize: FRONT_R_MAIN,
+        video: { ...liveInput().video, maxBitrateKbps: 2000, level: "4.0" },
+      }),
+      false,
+    );
+    expect(script).toContain(encoderTail(session));
+    expect(script).toContain(`${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START}`);
+    expect(script).toContain(",scale_vt=w=%s:h=%s,hwdownload,format=nv12,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p");
+    expect(script).toContain("VTDEC='-flags low_delay -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld'");
+    expect(script).toContain("-benchmark $3 -i");
+    expect(hasPair(session, "-flags", "low_delay")).toBe(true);
+    expect(session.indexOf("-flags")).toBeLessThan(session.indexOf("-i"));
     expect(script).toContain("videotoolbox_vld");
     expect(script).toContain("scale_vt=w=");
     expect(script).toContain("pr60_live_full_chain");
@@ -783,5 +798,9 @@ describe("big-main libx264 chain", () => {
     expect(script).not.toContain("h264_videotoolbox");
     expect(script).not.toContain("-realtime 1");
     expect(script).toContain("-preset faster");
+  });
+
+  it("rounds an odd fitted edge down to even", () => {
+    expect(fitEvenInside({ width: 1280, height: 713 }, { width: 1280, height: 720 })).toEqual({ width: 1280, height: 712 });
   });
 });
