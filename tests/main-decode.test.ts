@@ -35,8 +35,10 @@ import {
   HW_DECODE_FIRST_FRAME_MS,
   HW_DECODE_STALL_MS,
   liveHardwareDecode,
+  liveHardwareEncode,
   type LiveFfmpegInput,
   SOFTWARE_DECODE_MAX_MAIN_PIXELS,
+  videotoolboxEncodeInitFailed,
 } from "../src/homekit.js";
 import { SnapshotCache } from "../src/snapshot-cache.js";
 
@@ -290,6 +292,7 @@ interface Proc extends EventEmitter {
 async function fakeDelegate(
   main: Size | null = FRONT_R_MAIN,
   camera: Camera = FRONT_R,
+  extra: { hardwareEncode?: "videotoolbox"; encodeFallback?: boolean } = {},
 ): Promise<{ delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> }> {
   const procs: Proc[] = [];
   const spawnFn = vi.fn((_bin: string, args: string[]) => {
@@ -305,6 +308,7 @@ async function fakeDelegate(
     includeAudio: false,
     mainStreamUrl: `rtsp://127.0.0.1:8554/${slug}`,
     hardwareDecode: "videotoolbox",
+    ...extra,
     ...(camera.sub ? { liveResolution: camera.sub } : {}),
   });
   const forceStop = vi.fn();
@@ -624,4 +628,172 @@ describe.skipIf(process.platform === "darwin")("VideoToolbox fallback with a rea
     expect(forceStop).not.toHaveBeenCalled();
     expect(fallbacks(log)).toEqual([{ sessionId: "real", reason: "exit", frames: 0 }]);
   }, 60_000);
+});
+
+function encodeFallbacks(log: string): Record<string, unknown>[] {
+  return log
+    .split("\n")
+    .map((line) => line.match(/ARGUS_TELEMETRY: (.+)$/)?.[1])
+    .filter((json): json is string => json !== undefined)
+    .map((json) => JSON.parse(json) as { event: string; metadata?: Record<string, unknown> })
+    .filter((entry) => entry.event === "live_encode_fallback")
+    .map((entry) => entry.metadata ?? {});
+}
+
+const onVtEncode = (proc: Proc | undefined): boolean => hasPair(proc?.args ?? [], "-c:v", "h264_videotoolbox");
+
+describe("VideoToolbox encode for the three big mains", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("encodes those mains with h264_videotoolbox Baseline, constant bitrate, and realtime off", () => {
+    const args = buildLiveFfmpegArgs(
+      liveInput({ sourceTier: "main", hwDecode: "videotoolbox", hwEncode: "videotoolbox", video: { ...liveInput().video, maxBitrateKbps: 2000, level: "3.1" } }),
+      false,
+    );
+    expect(hasPair(args, "-c:v", "h264_videotoolbox")).toBe(true);
+    expect(args).not.toContain("libx264");
+    expect(hasPair(args, "-profile:v", "baseline")).toBe(true);
+    expect(hasPair(args, "-level", "3.1")).toBe(true);
+    expect(hasPair(args, "-pix_fmt", "yuv420p")).toBe(true);
+    expect(hasPair(args, "-b:v", "2000k")).toBe(true);
+    expect(hasPair(args, "-maxrate", "2000k")).toBe(true);
+    expect(hasPair(args, "-bufsize", "4000k")).toBe(true);
+    expect(hasPair(args, "-constant_bit_rate", "1")).toBe(true);
+    expect(hasPair(args, "-realtime", "0")).toBe(true);
+    expect(args.join(" ")).not.toContain("-realtime 1");
+    expect(hasPair(args, "-allow_sw", "0")).toBe(true);
+    expect(args).not.toContain("-bf");
+    expect(args).not.toContain("-preset");
+    expect(args).toContain("dump_extra=freq=keyframe");
+    expect(hasPair(args, "-hwaccel", "videotoolbox")).toBe(true);
+  });
+
+  it("leaves libx264 in place for a sub, a capped tile, and a session that did not ask for hardware encode", () => {
+    const sub = liveInput({ inputUrl: SUB_URL, sourceTier: "sub", hwEncode: "videotoolbox" });
+    expect(buildLiveFfmpegArgs(sub).join(" ")).toContain("-c:v libx264");
+    expect(buildLiveFfmpegArgs(sub)).not.toContain("h264_videotoolbox");
+    const plain = buildLiveFfmpegArgs(liveInput({ sourceTier: "main" }), false);
+    expect(plain.join(" ")).toContain("-preset faster");
+    expect(plain).not.toContain("h264_videotoolbox");
+  });
+
+  it("uses ultrafast libx264, still Baseline and no B-frames, when software encode is requested", () => {
+    const args = buildLiveFfmpegArgs(liveInput({ sourceTier: "main", hwDecode: "videotoolbox", softwareEncode: "ultrafast" }), false);
+    expect(args.join(" ")).toContain("-c:v libx264");
+    expect(hasPair(args, "-preset", "ultrafast")).toBe(true);
+    expect(hasPair(args, "-profile:v", "baseline")).toBe(true);
+    expect(hasPair(args, "-bf", "0")).toBe(true);
+    expect(hasPair(args, "-hwaccel", "videotoolbox")).toBe(true);
+    expect(args).not.toContain("h264_videotoolbox");
+  });
+
+  it("grants VideoToolbox encode on macOS only, and ARGUS_LIVE_HWENCODE=0 withdraws it without touching decode", () => {
+    expect(liveHardwareEncode("darwin", {})).toBe("videotoolbox");
+    expect(liveHardwareEncode("darwin", { ARGUS_LIVE_HWENCODE: "0" })).toBeUndefined();
+    expect(liveHardwareEncode("linux", {})).toBeUndefined();
+    expect(liveHardwareDecode("darwin", { ARGUS_LIVE_HWENCODE: "0" })).toBe("videotoolbox");
+  });
+
+  it("does not treat a decode setup failure as an encode failure", () => {
+    expect(videotoolboxEncodeInitFailed("Failed setup for format videotoolbox_vld: hwaccel initialisation returned error.")).toBe(false);
+    expect(videotoolboxEncodeInitFailed("Error while opening encoder for output stream #0:0")).toBe(true);
+    expect(videotoolboxEncodeInitFailed("[h264_videotoolbox @ 0x1] Error setting option constant_bit_rate")).toBe(true);
+  });
+
+  it("selects VideoToolbox encode only for Backyard Left, Front L and Front R", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const encoded: string[] = [];
+    for (const camera of measuredFleet()) {
+      const { delegate, procs } = await fakeDelegate(camera.main, camera, {
+        hardwareEncode: "videotoolbox",
+        encodeFallback: true,
+      });
+      await prepare(delegate, camera.name);
+      await start(delegate, camera.name, camera.aspect === "16:9" ? 1280 : 640, camera.aspect === "16:9" ? 720 : 480);
+      if (onVtEncode(procs[0])) encoded.push(camera.name);
+      stop(delegate, camera.name);
+    }
+    expect(encoded).toEqual(["Backyard Left", "Front L", "Front R"]);
+  });
+
+  it("falls back to ultrafast and keeps VideoToolbox decode when the encoder fails to open", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, {
+      hardwareEncode: "videotoolbox",
+      encodeFallback: true,
+    });
+    try {
+      await prepare(delegate, "enc-init");
+      await start(delegate, "enc-init");
+      expect(onVtEncode(procs[0])).toBe(true);
+      const log = await capture(async () => {
+        procs[0]!.stderr.write("[h264_videotoolbox @ 0x1] Error while opening encoder\n");
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(procs).toHaveLength(2);
+      expect(onVtEncode(procs[1])).toBe(false);
+      expect(hasPair(procs[1]!.args, "-preset", "ultrafast")).toBe(true);
+      expect(onVideoToolbox(procs[1])).toBe(true);
+      expect(forceStop).not.toHaveBeenCalled();
+      expect(encodeFallbacks(log)).toEqual([{ sessionId: "enc-init", reason: "init", frames: 0 }]);
+    } finally {
+      stop(delegate, "enc-init");
+    }
+  });
+
+  it("falls back to ultrafast and keeps VideoToolbox decode when the encoder stalls", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, {
+      hardwareEncode: "videotoolbox",
+      encodeFallback: true,
+    });
+    try {
+      await prepare(delegate, "enc-stall");
+      await start(delegate, "enc-stall");
+      const log = await capture(async () => {
+        await vi.advanceTimersByTimeAsync(HW_DECODE_FIRST_FRAME_MS);
+      });
+      expect(procs).toHaveLength(2);
+      expect(hasPair(procs[1]!.args, "-preset", "ultrafast")).toBe(true);
+      expect(onVideoToolbox(procs[1])).toBe(true);
+      expect(encodeFallbacks(log)).toEqual([{ sessionId: "enc-stall", reason: "stall", frames: 0 }]);
+    } finally {
+      stop(delegate, "enc-stall");
+    }
+  });
+
+  it("names the VideoToolbox encode lines in the Mini bench, and keeps the libx264 lines", () => {
+    const script = readFileSync(new URL("../scripts/mini-live-bench.sh", import.meta.url), "utf8");
+    for (const line of [
+      "pr60_vt_encode_full_chain",
+      "pr60_sw_encode_fallback_full_chain",
+      "concurrent_vt_encode_full_chain",
+      "pr60_videotoolbox_full_chain",
+      "pr60_software_full_chain",
+      "concurrent_videotoolbox_full_chain",
+    ]) {
+      expect(script, line).toContain(line);
+    }
+    expect(script).toContain("-realtime 0");
+    expect(script).not.toContain("-realtime 1");
+    expect(script).toContain("-preset ultrafast");
+    expect(script).toContain("-preset faster");
+  });
+
+  it("uses the ultrafast fallback, not VideoToolbox encode, when the kill switch is off", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, { encodeFallback: true });
+    try {
+      await prepare(delegate, "killed");
+      await start(delegate, "killed");
+      expect(onVtEncode(procs[0])).toBe(false);
+      expect(hasPair(procs[0]!.args, "-preset", "ultrafast")).toBe(true);
+      expect(hasPair(procs[0]!.args, "-profile:v", "baseline")).toBe(true);
+      expect(onVideoToolbox(procs[0])).toBe(true);
+    } finally {
+      stop(delegate, "killed");
+    }
+  });
 });

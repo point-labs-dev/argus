@@ -17,6 +17,7 @@ export type TelemetryEventType =
   | "live_session_stop"
   | "live_session_first_frame"
   | "live_decode_fallback"
+  | "live_encode_fallback"
   | "rtcp_after_first_frame"
   | "hksv_recording_start"
   | "hksv_first_fragment"
