@@ -2,11 +2,13 @@
  * MAIN decode for full-screen sessions.
  *
  * 12/1 9:11 PM ET on a8aa21a (serve.err.log, -progress pipe:2): Front R put out
- * 896 frames with 550 dups in 30.3 s, and Front L 323 with 140 dups in 18.1 s.
- * That is about 11 and 10 decoded pictures a second against the main's 25 fps.
- * Garage on its 640x480 sub kept up.
+ * 896 frames with 550 dups in a 30.7 s session, and Front L 323 with 140 dups
+ * in 18.7 s. That is about 11 and 10 decoded pictures a second against the
+ * main's 25 fps. Garage on its 640x480 sub kept up.
  *
- * 1. On the Mac a MAIN session decodes on VideoToolbox. Subs never do.
+ * 1. On the Mac a MAIN session decodes on VideoToolbox when the polled main
+ *    still is larger than 2560x1920. Subs and smaller mains never do, so an
+ *    Apple TV grid of six 720p asks puts only the NVR mains on the pool.
  * 2. Software MAIN decode is not pinned to one thread. `-flags low_delay`
  *    turns off HEVC frame threading, and the NVR main has no WPP to fall back on.
  * 3. A VideoToolbox session that exits or stalls before it sends a picture,
@@ -90,7 +92,9 @@ function run(args: string[]): void {
   if (result.status !== 0) throw new Error(`ffmpeg exited ${result.status}\n${result.stderr}`);
 }
 
-function cache(): SnapshotCache {
+const FRONT_R_MAIN = { width: 4512, height: 2512 };
+
+function cache(main?: { width: number; height: number }): SnapshotCache {
   const config = parseArgusConfig({
     cameras: [{
       name: "Front R",
@@ -108,13 +112,23 @@ function cache(): SnapshotCache {
     go2rtc: { binary: "./go2rtc", api_port: 1984 },
     server: { port: 8080 },
   });
-  const jpeg = Buffer.from([0xff, 0xd8]);
+  const jpeg = main
+    ? Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, main.height >> 8, main.height & 0xff, main.width >> 8, main.width & 0xff, 0x03, 0, 0, 0, 0])
+    : Buffer.from([0xff, 0xd8]);
   const fetchFn = (async () => ({
     ok: true,
     status: 200,
     arrayBuffer: async () => jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength),
   })) as unknown as typeof fetch;
   return new SnapshotCache(config, { fetch: fetchFn });
+}
+
+/** A cache holding a polled main still of the given size, as serve's 10 s main poll leaves it. */
+async function cacheWithMain(main: { width: number; height: number } | null = FRONT_R_MAIN): Promise<SnapshotCache> {
+  if (!main) return cache();
+  const snapshots = cache(main);
+  await snapshots.refresh("Front R", "main");
+  return snapshots;
 }
 
 function prepareRequest(sessionID: string, videoPort = 50000) {
@@ -253,14 +267,16 @@ interface Proc extends EventEmitter {
   args: string[];
 }
 
-function fakeDelegate(): { delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> } {
+async function fakeDelegate(
+  main: { width: number; height: number } | null = FRONT_R_MAIN,
+): Promise<{ delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> }> {
   const procs: Proc[] = [];
   const spawnFn = vi.fn((_bin: string, args: string[]) => {
     const proc = Object.assign(new EventEmitter(), { stderr: new PassThrough(), kill: vi.fn(), args });
     procs.push(proc);
     return proc;
   }) as unknown as typeof spawn;
-  const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, cache(), {
+  const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, await cacheWithMain(main), {
     aspect: "16:9",
     spawnFn,
     verbose: false,
@@ -286,7 +302,7 @@ describe("VideoToolbox fallback", () => {
 
   it("respawns in software when VideoToolbox sends no picture", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = fakeDelegate();
+    const { delegate, procs, forceStop } = await fakeDelegate();
     try {
       await prepare(delegate, "no-picture");
       await start(delegate, "no-picture");
@@ -308,7 +324,7 @@ describe("VideoToolbox fallback", () => {
 
   it("respawns in software when VideoToolbox stalls after its first pictures", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = fakeDelegate();
+    const { delegate, procs, forceStop } = await fakeDelegate();
     try {
       await prepare(delegate, "stall");
       await start(delegate, "stall");
@@ -329,7 +345,7 @@ describe("VideoToolbox fallback", () => {
 
   it("respawns in software when VideoToolbox fails to open and ffmpeg decodes on one thread instead", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = fakeDelegate();
+    const { delegate, procs, forceStop } = await fakeDelegate();
     try {
       await prepare(delegate, "init");
       await start(delegate, "init");
@@ -354,7 +370,7 @@ describe("VideoToolbox fallback", () => {
 
   it("keeps a VideoToolbox session that keeps sending pictures", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs } = fakeDelegate();
+    const { delegate, procs } = await fakeDelegate();
     try {
       await prepare(delegate, "steady");
       await start(delegate, "steady");
@@ -371,7 +387,7 @@ describe("VideoToolbox fallback", () => {
 
   it("respawns in software when VideoToolbox exits before its first picture", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = fakeDelegate();
+    const { delegate, procs, forceStop } = await fakeDelegate();
     try {
       await prepare(delegate, "exit-early");
       await start(delegate, "exit-early");
@@ -389,7 +405,7 @@ describe("VideoToolbox fallback", () => {
 
   it("tears down as before when a VideoToolbox session exits after pictures", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = fakeDelegate();
+    const { delegate, procs, forceStop } = await fakeDelegate();
     try {
       await prepare(delegate, "exit-late");
       await start(delegate, "exit-late");
@@ -404,7 +420,7 @@ describe("VideoToolbox fallback", () => {
 
   it("starts the camera's next MAIN session in software after a fallback", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs } = fakeDelegate();
+    const { delegate, procs } = await fakeDelegate();
     try {
       await prepare(delegate, "first");
       await start(delegate, "first");
@@ -421,9 +437,36 @@ describe("VideoToolbox fallback", () => {
     }
   });
 
+  it("decodes a 2560x1920 main in software, so an Apple TV grid of direct cameras stays off the VideoToolbox pool", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = await fakeDelegate({ width: 2560, height: 1920 });
+    try {
+      await prepare(delegate, "direct");
+      await start(delegate, "direct");
+      expect(procs[0]!.args.join(" ")).toContain(`-i ${MAIN_URL}`);
+      expect(onVideoToolbox(procs[0])).toBe(false);
+      expect(procs[0]!.args.join(" ")).not.toContain("low_delay");
+    } finally {
+      stop(delegate, "direct");
+    }
+  });
+
+  it("decodes MAIN in software until the main poll has a still", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = await fakeDelegate(null);
+    try {
+      await prepare(delegate, "cold");
+      await start(delegate, "cold");
+      expect(procs[0]!.args.join(" ")).toContain(`-i ${MAIN_URL}`);
+      expect(onVideoToolbox(procs[0])).toBe(false);
+    } finally {
+      stop(delegate, "cold");
+    }
+  });
+
   it("decodes tiles in software and grants VideoToolbox on a reconfigure to full screen", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs } = fakeDelegate();
+    const { delegate, procs } = await fakeDelegate();
     try {
       await prepare(delegate, "tile");
       await start(delegate, "tile", 854, 480);
@@ -478,7 +521,7 @@ describe.skipIf(process.platform === "darwin")("VideoToolbox fallback with a rea
       spawned.push(args);
       return spawn("ffmpeg", local, options);
     }) as unknown as typeof spawn;
-    const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, cache(), {
+    const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, await cacheWithMain(), {
       aspect: "16:9",
       spawnFn,
       verbose: false,
