@@ -40,12 +40,20 @@ export interface LiveVideoFilterInput extends AspectScaleFilterInput {
 /**
  * Drop decoded frames until the first keyframe, then keep every frame.
  * `key` is 1 on that frame. `st` and `ld` remember it. Escaped commas keep
- * the expression in one filter. The kept frame stays on the source clock.
+ * the expression in one filter.
  */
 export const MAIN_KEYFRAME_GATE = "select=if(eq(key\\,1)\\,st(1\\,1)\\,ld(1))";
+
+/**
+ * Start the video clock at the first kept frame. On the source clock that
+ * frame sits up to a GOP (4s on the NVR) into the session. With audio in the
+ * input, `-r` then fills the gap with duplicates sent in one burst, and every
+ * later RTP timestamp leads the sender report by the wait.
+ */
+export const MAIN_CLOCK_START = "setpts=PTS-STARTPTS";
 
 export function buildLiveVideoFilter(input: LiveVideoFilterInput): string {
   const scale = buildAspectScaleFilter(input);
   if (!input.holdForKeyframe) return scale;
-  return `${MAIN_KEYFRAME_GATE},${scale}`;
+  return `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`;
 }
