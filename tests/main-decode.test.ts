@@ -1,14 +1,17 @@
 /**
  * MAIN decode for full-screen sessions.
  *
- * 12/1 9:11 PM ET on a8aa21a (serve.err.log, -progress pipe:2): Front R put out
- * 896 frames with 550 dups in a 30.7 s session, and Front L 323 with 140 dups
- * in 18.7 s. That is about 11 and 10 decoded pictures a second against the
- * main's 25 fps. Garage on its 640x480 sub kept up.
+ * HM-reported. On a8aa21a (12/1 9:11 PM ET, -progress pipe:2) Front L decoded
+ * 183 pictures in the 16.4 s after its first frame, about 11 a second. Its NVR
+ * channel delivers about 19.7 a second, and one software thread on the Mini
+ * decodes its main at 14.07 fps. Front R decoded about 11.9 a second against
+ * the 12.0 its channel delivers. VideoToolbox decoded both mains at 85-94 fps
+ * on 0.3 core.
  *
  * 1. On the Mac a MAIN session decodes on VideoToolbox when the polled main
- *    still is larger than 2560x1920. Subs and smaller mains never do, so an
- *    Apple TV grid of six 720p asks puts only the NVR mains on the pool.
+ *    still is larger than 2560x1920: Backyard Left, Front L and Front R. A 4:3
+ *    camera never reads MAIN, so an Apple TV grid runs three VideoToolbox
+ *    sessions at once.
  * 2. Software MAIN decode is not pinned to one thread. `-flags low_delay`
  *    turns off HEVC frame threading, and the NVR main has no WPP to fall back on.
  * 3. A VideoToolbox session that exits or stalls before it sends a picture,
@@ -18,7 +21,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createSocket, type Socket } from "node:dgram";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -33,6 +36,7 @@ import {
   HW_DECODE_STALL_MS,
   liveHardwareDecode,
   type LiveFfmpegInput,
+  SOFTWARE_DECODE_MAX_MAIN_PIXELS,
 } from "../src/homekit.js";
 import { SnapshotCache } from "../src/snapshot-cache.js";
 
@@ -92,13 +96,25 @@ function run(args: string[]): void {
   if (result.status !== 0) throw new Error(`ffmpeg exited ${result.status}\n${result.stderr}`);
 }
 
-const FRONT_R_MAIN = { width: 4512, height: 2512 };
+interface Size {
+  width: number;
+  height: number;
+}
 
-function cache(main?: { width: number; height: number }): SnapshotCache {
+interface Camera {
+  name: string;
+  aspect: "16:9" | "4:3";
+  sub?: Size;
+}
+
+const FRONT_R: Camera = { name: "Front R", aspect: "16:9" };
+const FRONT_R_MAIN: Size = { width: 4512, height: 2512 };
+
+function cache(main?: Size, camera: Camera = FRONT_R): SnapshotCache {
   const config = parseArgusConfig({
     cameras: [{
-      name: "Front R",
-      aspect: "16:9",
+      name: camera.name,
+      aspect: camera.aspect,
       host: "10.0.0.5",
       channel: 3,
       mainCodec: "h265",
@@ -124,10 +140,10 @@ function cache(main?: { width: number; height: number }): SnapshotCache {
 }
 
 /** A cache holding a polled main still of the given size, as serve's 10 s main poll leaves it. */
-async function cacheWithMain(main: { width: number; height: number } | null = FRONT_R_MAIN): Promise<SnapshotCache> {
-  if (!main) return cache();
-  const snapshots = cache(main);
-  await snapshots.refresh("Front R", "main");
+async function cacheWithMain(main: Size | null = FRONT_R_MAIN, camera: Camera = FRONT_R): Promise<SnapshotCache> {
+  if (!main) return cache(undefined, camera);
+  const snapshots = cache(main, camera);
+  await snapshots.refresh(camera.name, "main");
   return snapshots;
 }
 
@@ -272,7 +288,8 @@ interface Proc extends EventEmitter {
 }
 
 async function fakeDelegate(
-  main: { width: number; height: number } | null = FRONT_R_MAIN,
+  main: Size | null = FRONT_R_MAIN,
+  camera: Camera = FRONT_R,
 ): Promise<{ delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> }> {
   const procs: Proc[] = [];
   const spawnFn = vi.fn((_bin: string, args: string[]) => {
@@ -280,13 +297,15 @@ async function fakeDelegate(
     procs.push(proc);
     return proc;
   }) as unknown as typeof spawn;
-  const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, await cacheWithMain(main), {
-    aspect: "16:9",
+  const slug = camera.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const delegate = new ArgusStreamingDelegate(camera.name, `rtsp://127.0.0.1:8554/${slug}-sub`, await cacheWithMain(main, camera), {
+    aspect: camera.aspect,
     spawnFn,
     verbose: false,
     includeAudio: false,
-    mainStreamUrl: MAIN_URL,
+    mainStreamUrl: `rtsp://127.0.0.1:8554/${slug}`,
     hardwareDecode: "videotoolbox",
+    ...(camera.sub ? { liveResolution: camera.sub } : {}),
   });
   const forceStop = vi.fn();
   delegate.controller = { forceStopStreamingSession: forceStop } as never;
@@ -298,6 +317,51 @@ function frames(proc: Proc, count: number): void {
 }
 
 const onVideoToolbox = (proc: Proc | undefined): boolean => hasPair(proc?.args ?? [], "-hwaccel", "videotoolbox");
+
+/** The "Measured frames (2026-10-16)" table in docs/camera-health.md. */
+function measuredFleet(): (Camera & { main: Size; sub: Size })[] {
+  const doc = readFileSync(new URL("../docs/camera-health.md", import.meta.url), "utf8");
+  const section = doc.slice(doc.indexOf("## Measured frames")).split(/\n## /)[0]!;
+  return [...section.matchAll(/^\| (.+?) \| (\d+)x(\d+)[^|]*\| (\d+)x(\d+)[^|]*\| (16:9|4:3) \|$/gm)].map((row) => ({
+    name: row[1]!.replace(/ \(.*\)$/, ""),
+    aspect: row[6] as "16:9" | "4:3",
+    main: { width: Number(row[2]), height: Number(row[3]) },
+    sub: { width: Number(row[4]), height: Number(row[5]) },
+  }));
+}
+
+describe("which cameras decode on VideoToolbox", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is exactly Backyard Left, Front L and Front R, so a grid runs three VideoToolbox sessions", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const fleet = measuredFleet();
+    expect(fleet.map((camera) => camera.name)).toEqual([
+      "Garage Door", "Doorbell", "Backyard", "Backyard Right", "Backyard Left", "Front L", "Front R",
+    ]);
+    const aboveCutoff = fleet
+      .filter((camera) => camera.main.width * camera.main.height > SOFTWARE_DECODE_MAX_MAIN_PIXELS)
+      .map((camera) => camera.name);
+    expect(aboveCutoff).toEqual(["Backyard Left", "Front L", "Front R"]);
+
+    const onPool: string[] = [];
+    for (const camera of fleet) {
+      const { delegate, procs } = await fakeDelegate(camera.main, camera);
+      // A 4:3 camera advertises only 640x480, so its largest ask is a tile.
+      const [width, height] = camera.aspect === "4:3" ? [640, 480] : [1280, 720];
+      try {
+        await prepare(delegate, camera.name);
+        await start(delegate, camera.name, width, height);
+        if (onVideoToolbox(procs[0])) onPool.push(camera.name);
+      } finally {
+        stop(delegate, camera.name);
+      }
+    }
+    expect(onPool).toEqual(["Backyard Left", "Front L", "Front R"]);
+  });
+});
 
 describe("VideoToolbox fallback", () => {
   afterEach(() => {
@@ -441,7 +505,7 @@ describe("VideoToolbox fallback", () => {
     }
   });
 
-  it("decodes a 2560x1920 main in software, so an Apple TV grid of direct cameras stays off the VideoToolbox pool", async () => {
+  it("decodes a 2560x1920 main in software", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { delegate, procs } = await fakeDelegate({ width: 2560, height: 1920 });
     try {
