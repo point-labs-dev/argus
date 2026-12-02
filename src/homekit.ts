@@ -887,6 +887,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       
       log(`ffmpeg: ${text.trimEnd()}`);
       this.noteDecodedFrames(session, sessionID, ffmpeg, text);
+      if (session.ffmpeg !== ffmpeg) return;
       
       if (!firstFrameEmitted && /^frame=([1-9]\d*)$/m.test(text)) {
         firstFrameEmitted = true;
@@ -1050,6 +1051,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       
       log(`ffmpeg: ${text.trimEnd()}`);
       this.noteDecodedFrames(session, sessionID, ffmpeg, text);
+      if (session.ffmpeg !== ffmpeg) return;
       
       // Parse progress format: "frame=N" on its own line. Detect frame≥1 (frame=0 is the
       // pre-encode state; frame=1 means first packet encoded and sent).
@@ -1143,6 +1145,12 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
   private noteDecodedFrames(session: ActiveSession, sessionID: string, ffmpeg: ChildProcess, text: string): void {
     const watch = session.hwDecodeWatch;
     if (!watch || watch.ffmpeg !== ffmpeg) return;
+    // libavcodec logs this when VTDecompressionSessionCreate fails, then decodes
+    // in software with this spawn's -flags low_delay: one thread on a 12MP main.
+    if (text.includes("Failed setup for format videotoolbox")) {
+      this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "init");
+      return;
+    }
     let frames = watch.frames;
     for (const match of text.matchAll(/^frame=(\d+)$/gm)) frames = Math.max(frames, Number(match[1]));
     if (frames === watch.frames) return;
@@ -1166,7 +1174,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     session: ActiveSession,
     sessionID: string,
     ffmpeg: ChildProcess,
-    reason: "exit" | "stall",
+    reason: "exit" | "stall" | "init",
   ): boolean {
     const watch = session.hwDecodeWatch;
     if (!watch || watch.ffmpeg !== ffmpeg || session.ended || session.ffmpeg !== ffmpeg) return false;
@@ -1176,10 +1184,11 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     this.clearHardwareDecodeWatch(session);
     this.hardwareDecodeBlockedUntil = Date.now() + HW_DECODE_COOLDOWN_MS;
     const { hwDecode: _failed, ...software } = state.streaming.liveInput;
-    this.logLine(`VideoToolbox decode ${reason === "exit" ? "exited" : "stalled"} after ${watch.frames} frames — respawning with software decode`);
+    const outcome = { exit: "exited", stall: "stalled", init: "failed to open" }[reason];
+    this.logLine(`VideoToolbox decode ${outcome} after ${watch.frames} frames — respawning with software decode`);
     emitTelemetry(this.cameraName, "live_decode_fallback", { sessionId: sessionID, reason, frames: watch.frames });
     delete session.ffmpeg;
-    if (reason === "stall") ffmpeg.kill("SIGKILL");
+    if (reason !== "exit") ffmpeg.kill("SIGKILL");
     this.spawnLiveForReconfigure(sessionID, session, software, "fallback");
     return true;
   }
