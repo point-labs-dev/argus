@@ -1342,6 +1342,7 @@ export function createCameraAccessory(
     delegate,
     recordingDelegate,
     setMotion: (detected: boolean, edge?: MotionEdge) => {
+      recordingDelegate.updateMotionDetected(detected);
       if (!motionSensor) return;
       motionSensor.updateCharacteristic(Characteristic.MotionDetected, detected);
       if (detected) {

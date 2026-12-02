@@ -21,6 +21,55 @@ function mp4Box(type: string, payload: Buffer): Buffer {
   return Buffer.concat([header, payload]);
 }
 
+const INIT_SEGMENT = Buffer.concat([mp4Box("ftyp", Buffer.from("isom")), mp4Box("moov", Buffer.from("moovdata"))]);
+
+function mediaFragment(n: number): Buffer {
+  return Buffer.concat([mp4Box("moof", Buffer.from(`moof${n}`)), mp4Box("mdat", Buffer.from(`mediadata${n}`))]);
+}
+
+function fakeFfmpeg() {
+  const stdout = new PassThrough();
+  const proc = Object.assign(new EventEmitter(), { stdout, stderr: new PassThrough(), kill: vi.fn() });
+  const spawnFn = vi.fn((..._args: unknown[]) => proc) as unknown as typeof import("node:child_process").spawn;
+  return { stdout, proc, spawnFn };
+}
+
+function fakeRecording() {
+  const { stdout, proc, spawnFn } = fakeFfmpeg();
+  const delegate = new ArgusRecordingDelegate("Cam", "rtsp://x/main", { spawnFn, verbose: false, aspect: "16:9" });
+  delegate.updateRecordingConfiguration(recordingConfig());
+  return { delegate, stdout, proc };
+}
+
+type DataSendHandler = { eventHandler: Record<string, (message: Record<string, unknown>) => void> };
+
+/** The slice of a hap-nodejs DataStreamConnection that a recording stream touches. */
+class FakeHdsConnection extends EventEmitter {
+  public readonly remoteAddress = "192.0.2.20";
+  public readonly data: Array<{ endOfStream?: boolean }> = [];
+  private handler: DataSendHandler | undefined;
+
+  public addProtocolHandler(_protocol: string, handler: DataSendHandler): void {
+    this.handler = handler;
+  }
+
+  public removeProtocolHandler(): void {}
+
+  public sendResponse(): void {}
+
+  public sendEvent(_protocol: string, topic: string, message: { endOfStream?: boolean }): void {
+    if (topic === "data") this.data.push(message);
+  }
+
+  public isConsideredClosed(): boolean {
+    return false;
+  }
+
+  public hub(topic: "ack" | "close", message: Record<string, unknown>): void {
+    this.handler?.eventHandler[topic]?.(message);
+  }
+}
+
 // A CameraRecordingConfiguration as HomeKit would select it (enum values inlined).
 function recordingConfig(resolution: [number, number, number] = [1280, 720, 30]) {
   return {
@@ -87,7 +136,8 @@ describe("buildRecordingFfmpegArgs", () => {
     expect(joined).toContain("scale=1280:720");
     expect(joined).toContain("-b:v 2000k");
     expect(joined).toContain("-ar 32000"); // samplerate 3 = KHZ_32
-    expect(joined).toContain("expr:gte(t,if(eq(n_forced,0),0,1+(n_forced-1)*4))");
+    expect(joined).toContain("-force_key_frames expr:gte(t,n_forced*4)");
+    expect(joined).not.toContain("n_forced-1");
   });
 
   it("keeps a negotiated one second fragment on that same interval", () => {
@@ -321,6 +371,128 @@ describe("ArgusRecordingDelegate", () => {
     stdout.end();
     await generator.return(undefined);
     await pending.catch(() => undefined);
+  });
+
+  it("ends the clip on the first fragment that completes after motion clears", async () => {
+    const { delegate, stdout, proc } = fakeRecording();
+    const generator = delegate.handleRecordingStreamRequest(10);
+
+    stdout.write(INIT_SEGMENT);
+    expect((await generator.next()).value?.isLast).toBe(false);
+    stdout.write(mediaFragment(1));
+    expect((await generator.next()).value?.isLast).toBe(false);
+
+    delegate.updateMotionDetected(false);
+    delegate.updateMotionDetected(true);
+    stdout.write(mediaFragment(2));
+    expect((await generator.next()).value?.isLast).toBe(false);
+
+    delegate.updateMotionDetected(false);
+    stdout.write(mediaFragment(3));
+    const last = await generator.next();
+    expect(last.value?.data.equals(mediaFragment(3))).toBe(true);
+    expect(last.value?.isLast).toBe(true);
+    expect(await generator.next()).toEqual({ done: true, value: undefined });
+    expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("yields the fragment that lands after the hub closes as the final packet", async () => {
+    const { delegate, stdout } = fakeRecording();
+    const abort = new AbortController();
+    const generator = delegate.handleRecordingStreamRequest(11, abort.signal);
+
+    stdout.write(INIT_SEGMENT);
+    expect((await generator.next()).value?.isLast).toBe(false);
+
+    abort.abort();
+    stdout.write(mediaFragment(1));
+    const last = await generator.next();
+    expect(last.value?.data.equals(mediaFragment(1))).toBe(true);
+    expect(last.value?.isLast).toBe(true);
+    expect((await generator.next()).done).toBe(true);
+  });
+});
+
+describe("HAP recording stream close", () => {
+  function garageAccessory(spawnFn: typeof import("node:child_process").spawn) {
+    const config = parseArgusConfig({
+      cameras: [{
+        name: "Garage Door",
+        aspect: "16:9",
+        host: "10.0.0.6",
+        channel: 0,
+        mainCodec: "h264",
+        username: "admin",
+        password: "x",
+        transport: "auto",
+        streams: { main: "main", sub: "sub" },
+      }],
+      recording: { path: "./rec", retention: { continuous: 3, motion: 7, alerts: 30 } },
+      homekit: { pin: "123-45-678" },
+      go2rtc: { binary: "./go2rtc", api_port: 1984 },
+      server: { port: 8080 },
+    });
+    const camera = config.cameras[0];
+    if (!camera) throw new Error("missing camera");
+    const fetchFn = (async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new Uint8Array([0xff, 0xd8]).buffer,
+    })) as unknown as typeof fetch;
+    return createCameraAccessory(
+      camera,
+      "rtsp://127.0.0.1:8554/garage-door-sub",
+      "rtsp://127.0.0.1:8554/garage-door",
+      new SnapshotCache(config, { fetch: fetchFn }),
+      { spawnFn, verbose: false },
+    );
+  }
+
+  it("ends a motion clip with endOfStream, no missing-isLast warning, and logs the hub ACK", async () => {
+    const { stdout, proc, spawnFn } = fakeFfmpeg();
+    const handle = garageAccessory(spawnFn);
+    const management = handle.delegate.controller?.recordingManagement as unknown as {
+      recordingActive: boolean;
+      selectedConfiguration: { parsed: unknown; base64: string };
+      handleDataSendOpen(connection: FakeHdsConnection, id: number, message: Record<string, unknown>): void;
+    };
+    const config = recordingConfig();
+    management.recordingActive = true;
+    management.selectedConfiguration = { parsed: config, base64: "" };
+    handle.recordingDelegate.updateRecordingConfiguration(config);
+
+    const connection = new FakeHdsConnection();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      handle.setMotion(true);
+      management.handleDataSendOpen(connection, 1, {
+        streamId: 1,
+        type: "ipcamera.recording",
+        target: "controller",
+        reason: "motion",
+      });
+      stdout.write(INIT_SEGMENT);
+      stdout.write(mediaFragment(1));
+      await vi.waitFor(() => expect(connection.data).toHaveLength(2));
+
+      handle.setMotion(false);
+      stdout.write(mediaFragment(2));
+      await vi.waitFor(() => expect(connection.data.at(-1)?.endOfStream).toBe(true));
+      await vi.waitFor(() => expect(proc.kill).toHaveBeenCalledWith("SIGKILL"));
+      const acked = withTelemetry(() => connection.hub("ack", { streamId: 1, endOfStream: true }))
+        .map((line) => JSON.parse(line.slice(line.indexOf("{"))) as { event: string; metadata?: Record<string, unknown> });
+
+      expect(connection.data.map((event) => event.endOfStream)).toEqual([false, false, true]);
+      expect(warn.mock.calls.flat().join(" ")).not.toContain("without setting RecordingPacket.isLast");
+      expect(acked.map((line) => line.event)).toEqual(["hksv_recording_ack", "hksv_recording_close", "hksv_span_close"]);
+      expect(acked[0]?.metadata?.streamId).toBe(1);
+      expect(acked[0]?.metadata?.sinceLastPacketMs).toBeTypeOf("number");
+      expect(acked[0]?.metadata?.sinceLastPacketMs).toBeGreaterThanOrEqual(0);
+      expect(acked[1]?.metadata).toEqual({ streamId: 1, reason: "NORMAL" });
+    } finally {
+      connection.emit("closed");
+      warn.mockRestore();
+    }
   });
 });
 

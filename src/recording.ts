@@ -97,21 +97,6 @@ function requireAspect(aspect: unknown, label: string): CameraAspect {
   return aspect;
 }
 
-const FIRST_FRAGMENT_SEC = 1;
-
-/**
- * The first media fragment is closed by the second forced keyframe. On a
- * realtime source that interval is the wall clock. One second for the first
- * interval, then the negotiated fragment length. A negotiated length of one
- * second or less stays on that single interval.
- */
-function recordingKeyframeExpr(fragmentSec: number): string {
-  if (fragmentSec <= FIRST_FRAGMENT_SEC) {
-    return `expr:gte(t,n_forced*${fragmentSec})`;
-  }
-  return `expr:gte(t,if(eq(n_forced,0),0,${FIRST_FRAGMENT_SEC}+(n_forced-1)*${fragmentSec}))`;
-}
-
 /** Recording options Argus offers to HomeKit (resolutions cover the required set). */
 export function buildRecordingOptions(): CameraRecordingOptions {
   return {
@@ -160,8 +145,7 @@ function recordingVideoFilter(width: number, height: number, aspect: CameraAspec
 /**
  * Pure builder for the FFmpeg fragmented-MP4 command HKSV records from. Unlike live
  * view, recording uses the full-res MAIN stream (transcoded H.264 + AAC-LC).
- * Each fragment starts on an IDR. The first interval is 1s and later intervals
- * follow the negotiated fragment length.
+ * Each fragment starts on an IDR and lasts the negotiated fragment length.
  */
 export function buildRecordingFfmpegArgs(
   mainUrl: string,
@@ -175,7 +159,6 @@ export function buildRecordingFfmpegArgs(
   const level = LEVEL_TO_X264[params.level] ?? "4.0";
   const fragmentSec = Math.max(config.mediaContainerConfiguration.fragmentLength / 1000, 1);
   const audioHz = SAMPLERATE_TO_HZ[config.audioCodec.samplerate] ?? 32000;
-  const keyframeExpr = recordingKeyframeExpr(fragmentSec);
 
   return [
     "-hide_banner",
@@ -192,8 +175,7 @@ export function buildRecordingFfmpegArgs(
 
     // ONE output carrying BOTH streams (unlike live view's two separate SRTP outputs,
     // so no -an/-vn here). Video: transcode the main stream to the negotiated H.264
-    // envelope. The first fragment closes at 1s. Later fragments stay on the
-    // negotiated length. Each one still begins on an IDR.
+    // envelope. Every fragment is the negotiated length and begins on an IDR.
     "-c:v", "libx264",
     "-preset", "veryfast",
     "-x264-params", "sync-lookahead=0:sliced-threads=1",
@@ -206,7 +188,7 @@ export function buildRecordingFfmpegArgs(
     "-b:v", `${params.bitRate}k`,
     "-maxrate", `${params.bitRate}k`,
     "-bufsize", `${2 * params.bitRate}k`,
-    "-force_key_frames", keyframeExpr,
+    "-force_key_frames", `expr:gte(t,n_forced*${fragmentSec})`,
 
     // audio: AAC-LC (ffmpeg native — no libfdk needed) at the negotiated rate.
     "-c:a", "aac",
@@ -237,9 +219,11 @@ export interface RecordingDelegateOptions {
 export class ArgusRecordingDelegate implements CameraRecordingDelegate {
   private configuration: CameraRecordingConfiguration | undefined;
   private active = false;
+  private motionDetected = true;
   private readonly processes = new Map<number, ChildProcess>();
   private readonly fragmentMono = new Map<number, FragmentSpan>();
   private readonly spanRecId = new Map<number, string>();
+  private readonly lastPacketMono = new Map<number, number>();
   private readonly ffmpegPath: string;
   private readonly verbose: boolean;
   private readonly spawnFn: typeof spawn;
@@ -264,6 +248,11 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
 
   public updateRecordingConfiguration(configuration: CameraRecordingConfiguration | undefined): void {
     this.configuration = configuration;
+  }
+
+  /** Mirrors the camera's HomeKit MotionDetected; hap-nodejs does not pass it to the recording delegate. */
+  public updateMotionDetected(detected: boolean): void {
+    this.motionDetected = detected;
   }
 
   public async *handleRecordingStreamRequest(streamId: number, signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
@@ -295,19 +284,18 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
       if (this.verbose) process.stderr.write(`[argus ${this.cameraName}] hksv-ffmpeg: ${chunk.toString().trimEnd()}\n`);
     });
 
-    // Deliver each segment the moment it completes. The previous shape held one
-    // segment back so the final one could be flagged isLast, which delayed
-    // EVERY packet by one full 4s fragment — the Home Hub got the init segment
-    // at ~+4s and the first visible video at ~+8s (measured,
-    // scripts/verify-hksv-delivery.mjs). The hub ends recordings itself
-    // (closeRecordingStream / the abort signal), so the clean-EOF isLast case
-    // never occurs in practice; if ffmpeg's output ends on its own, HAP-NodeJS
-    // logs the missing endOfStream and frees the stream via its close timeout.
+    // Deliver each segment the moment it completes. Holding one back to flag
+    // the final one isLast delayed EVERY packet by a full 4s fragment (init at
+    // ~+4s, first video at ~+8s, scripts/verify-hksv-delivery.mjs). Instead
+    // isLast rides on the first fragment that completes after motion clears or
+    // the hub closes. hap-nodejs only sends endOfStream on a packet with bytes,
+    // so an empty trailing packet would not end the clip.
     let mediaFragments = 0;
     try {
       for await (const segment of readFragmentedMp4(ffmpeg.stdout!)) {
         if (signal?.aborted) {
-          break;
+          yield { data: segment.data, isLast: true };
+          return;
         }
         if (!segment.isInit) {
           mediaFragments += 1;
@@ -329,7 +317,11 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
             emitSpan(this.cameraName, "hksv_span_fragment", { streamId, recId: state.recId }, metadata, mono);
           }
         }
-        yield { data: segment.data, isLast: false };
+        const isLast = !segment.isInit && !this.motionDetected;
+        const sentMono = stampMono();
+        if (sentMono !== undefined) this.lastPacketMono.set(streamId, sentMono);
+        yield { data: segment.data, isLast };
+        if (isLast) return;
       }
     } finally {
       emitTelemetry(this.cameraName, "hksv_recording_stop", { streamId });
@@ -339,6 +331,17 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
       this.processes.delete(streamId);
       this.fragmentMono.delete(streamId);
     }
+  }
+
+  /** hap-nodejs calls this when the hub ACKs endOfStream; that ACK is the normal close and frees HAP's recording slot. */
+  public acknowledgeStream(streamId: number): void {
+    const lastPacket = this.lastPacketMono.get(streamId);
+    const mono = stampMono();
+    emitTelemetry(this.cameraName, "hksv_recording_ack", {
+      streamId,
+      ...(lastPacket !== undefined && mono !== undefined ? { sinceLastPacketMs: mono - lastPacket } : {}),
+    });
+    this.closeRecordingStream(streamId, "NORMAL");
   }
 
   public closeRecordingStream(streamId: number, reason: unknown): void {
@@ -355,6 +358,7 @@ export class ArgusRecordingDelegate implements CameraRecordingDelegate {
       else emitSpan(this.cameraName, "hksv_span_close", { streamId });
       this.fragmentMono.delete(streamId);
       this.spanRecId.delete(streamId);
+      this.lastPacketMono.delete(streamId);
     }
   }
 }
