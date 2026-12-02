@@ -175,6 +175,8 @@ export interface LiveFfmpegInput {
    * Omit this for a sub session. The scale filter stays as it is.
    */
   sourceTier?: "main" | "sub";
+  /** "videotoolbox" decodes a MAIN source on the Mac's media engine. A sub ignores it. */
+  hwDecode?: "videotoolbox";
   audio: {
       port: number;
       localRtcpPort: number;
@@ -313,6 +315,20 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   // starts. Cuts ~50ms from startup path. Still fails fast on cold/missing streams.
   const analyzeArgs = ["-probesize", "100000", "-analyzeduration", "50000"];
 
+  // Decode. A sub is small H.264 and decodes in software with low_delay.
+  // Front L and Front R mains are 4512x2512 HEVC at 25 fps. In software on the
+  // Mini they decoded about 11 pictures a second (12/1 field log), so on the
+  // Mac a MAIN session decodes on VideoToolbox (see liveHardwareDecode).
+  // VideoToolbox decode sessions are a finite pool: on 2026-06-12 a grid of six
+  // MAIN sessions plus HKSV starved it, and ffmpeg falls back to software only
+  // when the device fails to open. Tiles now stay on the sub, and the delegate
+  // respawns a failed VideoToolbox session in software. Software MAIN decode
+  // drops low_delay, which turns off HEVC frame threading and, on a stream
+  // without WPP, pins the decode to one core.
+  const mainTier = input.sourceTier === "main";
+  const lowDelayArgs = mainTier && input.hwDecode === undefined ? [] : ["-flags", "low_delay"];
+  const hwDecodeArgs = mainTier && input.hwDecode === "videotoolbox" ? ["-hwaccel", "videotoolbox"] : [];
+
   const videoArgs = [
     "-hide_banner",
     "-loglevel", "error",
@@ -323,18 +339,11 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
     // discard corrupt packets and regenerate timestamps rather than aborting.
     // +flush_packets ensures immediate transmission (critical for HomeKit real-time).
     "-fflags", "+discardcorrupt+genpts+nobuffer+flush_packets",
-    "-flags", "low_delay",
+    ...lowDelayArgs,
     // Zero muxing delay for real-time RTP streaming (no buffering).
     "-max_delay", "0",
     ...analyzeArgs,
-    // SOFTWARE decode only. -hwaccel videotoolbox was tried 2026-06-12 and
-    // killed the first real ≥720p phone session: VideoToolbox decode sessions
-    // are a finite pool, and with the Apple TV grid (6 concurrent sessions) +
-    // HKSV recordings competing, per-picture decode fails continuously — and
-    // ffmpeg only falls back to software when INIT fails, not mid-stream — so
-    // the viewer gets zero frames (spinner → "not responding", controller
-    // STOP at 30s). Software decode of a 2560x1920 main is ~0.3 core and
-    // never exhausts.
+    ...hwDecodeArgs,
     "-rtsp_transport", "tcp",
     "-err_detect", "ignore_err",
     "-i", inputUrl,
@@ -471,10 +480,20 @@ interface RtcpAfterFrameBaseline {
   count: number;
 }
 
+/** "fallback" is a VideoToolbox session respawned with software decode. */
+type LiveSpawn = "start" | "reconfigure" | "fallback";
+
 interface RtcpAfterFrameWindow {
   sessionId: string;
-  spawn: "start" | "reconfigure";
+  spawn: LiveSpawn;
   baselines: RtcpAfterFrameBaseline[];
+}
+
+/** The VideoToolbox spawn a session is watching, and the highest frame= it has sent. */
+interface HardwareDecodeWatch {
+  ffmpeg: ChildProcess;
+  frames: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface ActiveSession {
@@ -482,6 +501,7 @@ interface ActiveSession {
   noRtcpConsumerTimer?: ReturnType<typeof setTimeout>;
   rtcpSockets?: ObservableRtcpSocket[];
   rtcpWindow?: RtcpAfterFrameWindow;
+  hwDecodeWatch?: HardwareDecodeWatch;
   ffmpeg?: ChildProcess;
   ended?: boolean;
   exited?: boolean;
@@ -495,6 +515,21 @@ interface WrappedForceStop {
 }
 
 export const NO_RTCP_CONSUMER_ABANDON_MS = 15 * 60 * 1000;
+
+/** A VideoToolbox session's wait for its first picture: the NVR's 4s GOP plus margin. */
+export const HW_DECODE_FIRST_FRAME_MS = 6000;
+/** After its first picture, a VideoToolbox session that sends nothing this long falls back. */
+export const HW_DECODE_STALL_MS = 3000;
+/** After a fallback, the camera's MAIN sessions start in software this long. */
+export const HW_DECODE_COOLDOWN_MS = 10 * 60 * 1000;
+
+/** MAIN sessions decode on VideoToolbox on macOS. ARGUS_LIVE_HWDECODE=0 keeps them in software. */
+export function liveHardwareDecode(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): "videotoolbox" | undefined {
+  return platform === "darwin" && env.ARGUS_LIVE_HWDECODE !== "0" ? "videotoolbox" : undefined;
+}
 
 export interface StreamingDelegateOptions {
   /** Which stream's stills to serve for HomeKit snapshot requests. Default "sub". */
@@ -534,6 +569,11 @@ export interface StreamingDelegateOptions {
   /** Injectable spawn for tests. */
   spawnFn?: typeof spawn;
   aspect: CameraAspect;
+  /**
+   * Decode MAIN sessions on VideoToolbox. Serve sets it from liveHardwareDecode.
+   * A session that exits or stalls on it respawns with software decode.
+   */
+  hardwareDecode?: "videotoolbox";
 }
 
 /**
@@ -577,6 +617,8 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
   private readonly mainStreamUrl?: string;
   private readonly bindAddress?: string;
   private readonly spawnFn: typeof spawn;
+  private readonly hardwareDecode: "videotoolbox" | undefined;
+  private hardwareDecodeBlockedUntil = 0;
 
   public constructor(
     public readonly cameraName: string,
@@ -597,6 +639,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (options.mainStreamUrl !== undefined) this.mainStreamUrl = options.mainStreamUrl;
     if (options.bindAddress !== undefined) this.bindAddress = options.bindAddress;
     this.spawnFn = options.spawnFn ?? spawn;
+    this.hardwareDecode = options.hardwareDecode;
 
     // Initialize policy engine with configuration
     const capWidth = process.env.ARGUS_LIVE_CAP ? parseInt(process.env.ARGUS_LIVE_CAP, 10) : 854;
@@ -780,7 +823,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       controllerAddress: liveInput.targetAddress,
     });
 
-    const next: LiveFfmpegInput = {
+    const next = this.withDecode({
       ...liveInput,
       inputUrl: plan.policy.source.streamUrl,
       sourceTier: plan.policy.source.tier,
@@ -791,7 +834,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
         fps: request.video.fps,
         maxBitrateKbps: plan.policy.encode.bitrateKbps,
       },
-    };
+    });
 
     this.logLine(
       `HomeKit reconfigure: asked=${request.video.width}x${request.video.height}@${request.video.fps} ` +
@@ -810,11 +853,15 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     this.spawnLiveForReconfigure(request.sessionID, session, next);
   }
 
-  /** Spawn FFmpeg for RECONFIGURE (updates state machine via reconfigure() instead of start()). */
+  /**
+   * Respawn FFmpeg inside a streaming session, for RECONFIGURE or a VideoToolbox
+   * fallback (updates state machine via reconfigure() instead of start()).
+   */
   private spawnLiveForReconfigure(
     sessionID: string,
     session: ActiveSession,
     liveInput: LiveFfmpegInput,
+    spawnKind: "reconfigure" | "fallback" = "reconfigure",
   ): void {
     const args = buildLiveFfmpegArgs(liveInput, this.includeAudio);
 
@@ -828,6 +875,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
 
     // Use state machine's reconfigure() to update live input and ffmpeg
     session.stateMachine.reconfigure(liveInput, ffmpeg);
+    this.watchHardwareDecode(session, sessionID, ffmpeg, liveInput);
 
     // Detect first frame (same as spawnLive)
     let firstFrameEmitted = false;
@@ -838,10 +886,11 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       if (stderrBuffer.length > 5) stderrBuffer.shift();
       
       log(`ffmpeg: ${text.trimEnd()}`);
+      this.noteDecodedFrames(session, sessionID, ffmpeg, text);
       
       if (!firstFrameEmitted && /^frame=([1-9]\d*)$/m.test(text)) {
         firstFrameEmitted = true;
-        this.beginRtcpAfterFirstFrame(session, sessionID, "reconfigure");
+        this.beginRtcpAfterFirstFrame(session, sessionID, spawnKind);
         emitTelemetry(this.cameraName, "live_session_first_frame", { sessionId: sessionID });
         emitTiming({ stage: "live_first_frame", camera: this.cameraName, sessionId: sessionID });
       }
@@ -937,9 +986,9 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       },
     };
     
-    const liveInput: LiveFfmpegInput = this.bindAddress
-      ? { ...liveInputBase, localAddress: this.bindAddress }
-      : liveInputBase;
+    const liveInput = this.withDecode(
+      this.bindAddress ? { ...liveInputBase, localAddress: this.bindAddress } : liveInputBase,
+    );
 
     this.spawnLive(request.sessionID, session, liveInput, callback);
   }
@@ -980,6 +1029,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       ...(audioReturnSocket && { audioReturnSocket: audioReturnSocket.getSocket() }),
     };
     session.stateMachine.start(streamingData);
+    this.watchHardwareDecode(session, sessionID, ffmpeg, liveInput);
     const rtcpSockets = [videoReturnSocket];
     if (audioReturnSocket) rtcpSockets.push(audioReturnSocket);
     session.rtcpSockets = rtcpSockets;
@@ -999,6 +1049,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       if (stderrBuffer.length > 5) stderrBuffer.shift();
       
       log(`ffmpeg: ${text.trimEnd()}`);
+      this.noteDecodedFrames(session, sessionID, ffmpeg, text);
       
       // Parse progress format: "frame=N" on its own line. Detect frame≥1 (frame=0 is the
       // pre-encode state; frame=1 means first packet encoded and sent).
@@ -1066,10 +1117,77 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (this.endSession(sessionID)) this.notifyHomeKit(sessionID);
   }
 
+  /** Grant VideoToolbox to a MAIN input unless a recent fallback on this camera withdrew it. */
+  private withDecode(liveInput: LiveFfmpegInput): LiveFfmpegInput {
+    const { hwDecode: _granted, ...software } = liveInput;
+    if (liveInput.sourceTier !== "main" || this.hardwareDecode === undefined) return software;
+    if (Date.now() < this.hardwareDecodeBlockedUntil) return software;
+    return { ...software, hwDecode: this.hardwareDecode };
+  }
+
+  private watchHardwareDecode(
+    session: ActiveSession,
+    sessionID: string,
+    ffmpeg: ChildProcess,
+    liveInput: LiveFfmpegInput,
+  ): void {
+    this.clearHardwareDecodeWatch(session);
+    if (liveInput.hwDecode === undefined) return;
+    session.hwDecodeWatch = {
+      ffmpeg,
+      frames: 0,
+      timer: setTimeout(() => this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "stall"), HW_DECODE_FIRST_FRAME_MS),
+    };
+  }
+
+  private noteDecodedFrames(session: ActiveSession, sessionID: string, ffmpeg: ChildProcess, text: string): void {
+    const watch = session.hwDecodeWatch;
+    if (!watch || watch.ffmpeg !== ffmpeg) return;
+    let frames = watch.frames;
+    for (const match of text.matchAll(/^frame=(\d+)$/gm)) frames = Math.max(frames, Number(match[1]));
+    if (frames === watch.frames) return;
+    watch.frames = frames;
+    clearTimeout(watch.timer);
+    watch.timer = setTimeout(() => this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "stall"), HW_DECODE_STALL_MS);
+  }
+
+  private clearHardwareDecodeWatch(session: ActiveSession): void {
+    if (session.hwDecodeWatch) clearTimeout(session.hwDecodeWatch.timer);
+    delete session.hwDecodeWatch;
+  }
+
+  /**
+   * Respawn a watched VideoToolbox session with software decode. A decoder
+   * that fails picture by picture sends nothing and never exits, so a stall
+   * counts. An exit counts only before the first picture. Returns false when
+   * `ffmpeg` is not the session's watched spawn.
+   */
+  private fallBackToSoftwareDecode(
+    session: ActiveSession,
+    sessionID: string,
+    ffmpeg: ChildProcess,
+    reason: "exit" | "stall",
+  ): boolean {
+    const watch = session.hwDecodeWatch;
+    if (!watch || watch.ffmpeg !== ffmpeg || session.ended || session.ffmpeg !== ffmpeg) return false;
+    if (reason === "exit" && watch.frames > 0) return false;
+    const state = session.stateMachine.getState();
+    if (state.tag !== "STREAMING") return false;
+    this.clearHardwareDecodeWatch(session);
+    this.hardwareDecodeBlockedUntil = Date.now() + HW_DECODE_COOLDOWN_MS;
+    const { hwDecode: _failed, ...software } = state.streaming.liveInput;
+    this.logLine(`VideoToolbox decode ${reason === "exit" ? "exited" : "stalled"} after ${watch.frames} frames — respawning with software decode`);
+    emitTelemetry(this.cameraName, "live_decode_fallback", { sessionId: sessionID, reason, frames: watch.frames });
+    delete session.ffmpeg;
+    if (reason === "stall") ffmpeg.kill("SIGKILL");
+    this.spawnLiveForReconfigure(sessionID, session, software, "fallback");
+    return true;
+  }
+
   private beginRtcpAfterFirstFrame(
     session: ActiveSession,
     sessionID: string,
-    spawn: "start" | "reconfigure",
+    spawn: LiveSpawn,
   ): void {
     if (this.sessions.get(sessionID) !== session) return;
     this.recordRtcpAfterFirstFrame(session);
@@ -1130,6 +1248,9 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
   ): void {
     this.logLine(`ffmpeg exited code=${code} signal=${signal}`);
     if (session.ended || session.ffmpeg !== ffmpeg) return;
+    if (this.ffmpegExitNotifiesHomeKit(code, signal) && this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "exit")) {
+      return;
+    }
     if (!acknowledged()) {
       session.exited = true;
       answer(new Error(`ffmpeg exited code=${code} signal=${signal}`));
@@ -1153,6 +1274,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (!session || session.ended) return false;
     session.ended = true;
     this.recordRtcpAfterFirstFrame(session);
+    this.clearHardwareDecodeWatch(session);
     if (session.noRtcpConsumerTimer) {
       clearTimeout(session.noRtcpConsumerTimer);
       delete session.noRtcpConsumerTimer;

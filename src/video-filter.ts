@@ -46,9 +46,9 @@ export const MAIN_KEYFRAME_GATE = "select=if(eq(key\\,1)\\,st(1\\,1)\\,ld(1))";
 
 /**
  * Start the video clock at the first kept frame. On the source clock that
- * frame sits up to a GOP (4s on the NVR) into the session. With audio in the
- * input, `-r` then fills the gap with duplicates sent in one burst, and every
- * later RTP timestamp leads the sender report by the wait.
+ * frame sits up to a GOP (4s on the NVR) into the session, and every RTP
+ * timestamp then leads the sender report by that wait. With an audio track in
+ * the input, `-r` also fills the wait with duplicates sent in one burst.
  */
 export const MAIN_CLOCK_START = "setpts=PTS-STARTPTS";
 
