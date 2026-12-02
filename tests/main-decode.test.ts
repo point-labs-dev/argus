@@ -1,0 +1,491 @@
+/**
+ * MAIN decode for full-screen sessions.
+ *
+ * 12/1 9:11 PM ET on a8aa21a (serve.err.log, -progress pipe:2): Front R put out
+ * 896 frames with 550 dups in 30.3 s, and Front L 323 with 140 dups in 18.1 s.
+ * That is about 11 and 10 decoded pictures a second against the main's 25 fps.
+ * Garage on its 640x480 sub kept up.
+ *
+ * 1. On the Mac a MAIN session decodes on VideoToolbox. Subs never do.
+ * 2. Software MAIN decode is not pinned to one thread. `-flags low_delay`
+ *    turns off HEVC frame threading, and the NVR main has no WPP to fall back on.
+ * 3. A VideoToolbox session that exits or stalls before it sends a picture,
+ *    or stalls after, respawns in the same session with software decode.
+ *    HomeKit is not told. Later MAIN sessions on that camera start in software.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createSocket, type Socket } from "node:dgram";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { AudioStreamingCodecType } from "hap-nodejs";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { parseArgusConfig } from "../src/config.js";
+import {
+  ArgusStreamingDelegate,
+  buildLiveFfmpegArgs,
+  HW_DECODE_FIRST_FRAME_MS,
+  HW_DECODE_STALL_MS,
+  liveHardwareDecode,
+  type LiveFfmpegInput,
+} from "../src/homekit.js";
+import { SnapshotCache } from "../src/snapshot-cache.js";
+
+const MAIN_URL = "rtsp://127.0.0.1:8554/front-r";
+const SUB_URL = "rtsp://127.0.0.1:8554/front-r-sub";
+
+function liveInput(overrides: Partial<LiveFfmpegInput> = {}): LiveFfmpegInput {
+  return {
+    inputUrl: MAIN_URL,
+    sourceTier: "main",
+    targetAddress: "127.0.0.1",
+    videoMode: "transcode",
+    aspect: "16:9",
+    video: {
+      port: 50000,
+      localRtcpPort: 50000,
+      ssrc: 1,
+      payloadType: 99,
+      maxBitrateKbps: 2000,
+      fps: 30,
+      width: 1280,
+      height: 720,
+      mtu: 1378,
+      profile: "baseline",
+      level: "3.1",
+      srtpParams: Buffer.alloc(30, 7).toString("base64"),
+    },
+    audio: {
+      port: 50002,
+      localRtcpPort: 50002,
+      ssrc: 2,
+      payloadType: 110,
+      codec: AudioStreamingCodecType.OPUS,
+      sampleRateKhz: 24,
+      maxBitrateKbps: 24,
+      srtpParams: Buffer.alloc(30, 9).toString("base64"),
+    },
+    ...overrides,
+  };
+}
+
+/** The flags that open and decode the input: everything from -fflags up to -i. */
+function decodeFlags(args: string[]): string[] {
+  const flags = args.slice(args.indexOf("-fflags"), args.indexOf("-i"));
+  const transport = flags.indexOf("-rtsp_transport");
+  if (transport >= 0) flags.splice(transport, 2);
+  return flags;
+}
+
+function hasPair(args: string[], flag: string, value: string): boolean {
+  return args.some((arg, index) => arg === flag && args[index + 1] === value);
+}
+
+function run(args: string[]): void {
+  const result = spawnSync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", ...args], { encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`ffmpeg exited ${result.status}\n${result.stderr}`);
+}
+
+function cache(): SnapshotCache {
+  const config = parseArgusConfig({
+    cameras: [{
+      name: "Front R",
+      aspect: "16:9",
+      host: "10.0.0.5",
+      channel: 3,
+      mainCodec: "h265",
+      username: "admin",
+      password: "x",
+      transport: "auto",
+      streams: { main: "main", sub: "sub" },
+    }],
+    recording: { path: "./rec", retention: { continuous: 3, motion: 7, alerts: 30 } },
+    homekit: { pin: "123-45-678" },
+    go2rtc: { binary: "./go2rtc", api_port: 1984 },
+    server: { port: 8080 },
+  });
+  const jpeg = Buffer.from([0xff, 0xd8]);
+  const fetchFn = (async () => ({
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength),
+  })) as unknown as typeof fetch;
+  return new SnapshotCache(config, { fetch: fetchFn });
+}
+
+function prepareRequest(sessionID: string, videoPort = 50000) {
+  return {
+    sessionID,
+    targetAddress: "127.0.0.1",
+    video: { port: videoPort, srtp_key: Buffer.alloc(16, 1), srtp_salt: Buffer.alloc(14, 2) },
+    audio: { port: videoPort + 2, srtp_key: Buffer.alloc(16, 3), srtp_salt: Buffer.alloc(14, 4) },
+  };
+}
+
+function startRequest(sessionID: string, width: number, height: number) {
+  return {
+    type: "start",
+    sessionID,
+    video: { pt: 99, max_bit_rate: 299, fps: 30, width, height, mtu: 1378, profile: 2, level: 2 },
+    audio: { pt: 110, sample_rate: 24, max_bit_rate: 24, codec: 3 },
+  };
+}
+
+async function prepare(delegate: ArgusStreamingDelegate, sessionID: string, videoPort?: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    delegate.prepareStream(prepareRequest(sessionID, videoPort) as never, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
+async function start(delegate: ArgusStreamingDelegate, sessionID: string, width = 1280, height = 720): Promise<void> {
+  const done = new Promise<void>((resolve, reject) => {
+    delegate.handleStreamRequest(startRequest(sessionID, width, height) as never, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(100);
+  await done;
+}
+
+function stop(delegate: ArgusStreamingDelegate, sessionID: string): void {
+  delegate.handleStreamRequest({ type: "stop", sessionID } as never, () => {});
+}
+
+async function capture(run: () => Promise<void>): Promise<string> {
+  const writes: string[] = [];
+  const original = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    await run();
+  } finally {
+    process.stderr.write = original;
+  }
+  return writes.join("");
+}
+
+function fallbacks(log: string): Record<string, unknown>[] {
+  return log
+    .split("\n")
+    .map((line) => line.match(/ARGUS_TELEMETRY: (.+)$/)?.[1])
+    .filter((json): json is string => json !== undefined)
+    .map((json) => JSON.parse(json) as { event: string; metadata?: Record<string, unknown> })
+    .filter((entry) => entry.event === "live_decode_fallback")
+    .map((entry) => entry.metadata ?? {});
+}
+
+describe("MAIN decode args", () => {
+  it("decodes a MAIN source on VideoToolbox when the session asks for it", () => {
+    const flags = decodeFlags(buildLiveFfmpegArgs(liveInput({ hwDecode: "videotoolbox" }), false));
+    expect(hasPair(flags, "-hwaccel", "videotoolbox"), flags.join(" ")).toBe(true);
+  });
+
+  it("lets a software MAIN decode use frame threads", () => {
+    const flags = decodeFlags(buildLiveFfmpegArgs(liveInput(), false));
+    expect(flags, flags.join(" ")).not.toContain("low_delay");
+    expect(flags).not.toContain("-hwaccel");
+  });
+
+  it("leaves sub args alone, with or without a VideoToolbox grant", () => {
+    const sub = liveInput({ inputUrl: SUB_URL, sourceTier: "sub" });
+    const plain = buildLiveFfmpegArgs(sub);
+    expect(buildLiveFfmpegArgs({ ...sub, hwDecode: "videotoolbox" })).toEqual(plain);
+    expect(hasPair(plain, "-flags", "low_delay")).toBe(true);
+    expect(plain).not.toContain("-hwaccel");
+  });
+
+  it("grants VideoToolbox on macOS only, and ARGUS_LIVE_HWDECODE=0 withdraws it", () => {
+    expect(liveHardwareDecode("darwin", {})).toBe("videotoolbox");
+    expect(liveHardwareDecode("darwin", { ARGUS_LIVE_HWDECODE: "0" })).toBeUndefined();
+    expect(liveHardwareDecode("linux", {})).toBeUndefined();
+  });
+});
+
+describe("software MAIN decode on a Front R-shaped main", () => {
+  const dir = mkdtempSync(join(tmpdir(), "argus-main-decode-"));
+  const clip = join(dir, "front-r.mkv");
+
+  beforeAll(() => {
+    // A camera encoder, unlike x265's default, does not turn on WPP. Without
+    // it, HEVC has no slice threads, so frame threads are the only parallelism.
+    run([
+      "-f", "lavfi", "-i", "testsrc2=size=4512x2512:rate=25:duration=3",
+      "-vf", "noise=alls=12:allf=t",
+      "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-x265-params", "keyint=100:min-keyint=100:scenecut=0:bframes=0:wpp=0:bitrate=8000:vbv-maxrate=8000:vbv-bufsize=16000:log-level=error",
+      "-f", "matroska", clip,
+    ]);
+  }, 120_000);
+
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.skipIf(availableParallelism() < 2)("decodes on more than one core", () => {
+    const flags = decodeFlags(buildLiveFfmpegArgs(liveInput(), false));
+    const result = spawnSync(
+      "ffmpeg",
+      ["-hide_banner", "-nostats", "-benchmark", ...flags, "-i", clip, "-map", "0:v", "-f", "null", "-"],
+      { encoding: "utf8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const bench = result.stderr.match(/utime=([\d.]+)s stime=([\d.]+)s rtime=([\d.]+)s/);
+    if (!bench) throw new Error(`no -benchmark line\n${result.stderr}`);
+    const cores = (Number(bench[1]) + Number(bench[2])) / Number(bench[3]);
+    console.log(`front_r_main_decode flags="${flags.join(" ")}" cores=${cores.toFixed(2)} rtime=${bench[3]}s`);
+    expect(cores).toBeGreaterThan(1.4);
+  }, 60_000);
+});
+
+interface Proc extends EventEmitter {
+  stderr: PassThrough;
+  kill: ReturnType<typeof vi.fn>;
+  args: string[];
+}
+
+function fakeDelegate(): { delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> } {
+  const procs: Proc[] = [];
+  const spawnFn = vi.fn((_bin: string, args: string[]) => {
+    const proc = Object.assign(new EventEmitter(), { stderr: new PassThrough(), kill: vi.fn(), args });
+    procs.push(proc);
+    return proc;
+  }) as unknown as typeof spawn;
+  const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, cache(), {
+    aspect: "16:9",
+    spawnFn,
+    verbose: false,
+    includeAudio: false,
+    mainStreamUrl: MAIN_URL,
+    hardwareDecode: "videotoolbox",
+  });
+  const forceStop = vi.fn();
+  delegate.controller = { forceStopStreamingSession: forceStop } as never;
+  return { delegate, procs, forceStop };
+}
+
+function frames(proc: Proc, count: number): void {
+  proc.stderr.write(`frame=${count}\nfps=30.00\nprogress=continue\n`);
+}
+
+const onVideoToolbox = (proc: Proc | undefined): boolean => hasPair(proc?.args ?? [], "-hwaccel", "videotoolbox");
+
+describe("VideoToolbox fallback", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("respawns in software when VideoToolbox sends no picture", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = fakeDelegate();
+    try {
+      await prepare(delegate, "no-picture");
+      await start(delegate, "no-picture");
+      expect(onVideoToolbox(procs[0])).toBe(true);
+      const log = await capture(async () => {
+        await vi.advanceTimersByTimeAsync(HW_DECODE_FIRST_FRAME_MS);
+      });
+      expect(procs[0]!.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(procs).toHaveLength(2);
+      expect(onVideoToolbox(procs[1])).toBe(false);
+      expect(procs[1]!.args.join(" ")).toContain(`-i ${MAIN_URL}`);
+      expect(procs[1]!.args.join(" ")).not.toContain("low_delay");
+      expect(forceStop).not.toHaveBeenCalled();
+      expect(fallbacks(log)).toEqual([{ sessionId: "no-picture", reason: "stall", frames: 0 }]);
+    } finally {
+      stop(delegate, "no-picture");
+    }
+  });
+
+  it("respawns in software when VideoToolbox stalls after its first pictures", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = fakeDelegate();
+    try {
+      await prepare(delegate, "stall");
+      await start(delegate, "stall");
+      frames(procs[0]!, 12);
+      await vi.advanceTimersByTimeAsync(1000);
+      frames(procs[0]!, 42);
+      const log = await capture(async () => {
+        await vi.advanceTimersByTimeAsync(HW_DECODE_STALL_MS);
+      });
+      expect(procs).toHaveLength(2);
+      expect(onVideoToolbox(procs[1])).toBe(false);
+      expect(forceStop).not.toHaveBeenCalled();
+      expect(fallbacks(log)).toEqual([{ sessionId: "stall", reason: "stall", frames: 42 }]);
+    } finally {
+      stop(delegate, "stall");
+    }
+  });
+
+  it("keeps a VideoToolbox session that keeps sending pictures", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = fakeDelegate();
+    try {
+      await prepare(delegate, "steady");
+      await start(delegate, "steady");
+      for (let second = 1; second <= 20; second += 1) {
+        frames(procs[0]!, second * 30);
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.kill).not.toHaveBeenCalled();
+    } finally {
+      stop(delegate, "steady");
+    }
+  });
+
+  it("respawns in software when VideoToolbox exits before its first picture", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = fakeDelegate();
+    try {
+      await prepare(delegate, "exit-early");
+      await start(delegate, "exit-early");
+      const log = await capture(async () => {
+        procs[0]!.emit("exit", 244, null);
+      });
+      expect(procs).toHaveLength(2);
+      expect(onVideoToolbox(procs[1])).toBe(false);
+      expect(forceStop).not.toHaveBeenCalled();
+      expect(fallbacks(log)).toEqual([{ sessionId: "exit-early", reason: "exit", frames: 0 }]);
+    } finally {
+      stop(delegate, "exit-early");
+    }
+  });
+
+  it("tears down as before when a VideoToolbox session exits after pictures", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = fakeDelegate();
+    try {
+      await prepare(delegate, "exit-late");
+      await start(delegate, "exit-late");
+      frames(procs[0]!, 30);
+      procs[0]!.emit("exit", 1, null);
+      expect(procs).toHaveLength(1);
+      expect(forceStop).toHaveBeenCalledTimes(1);
+    } finally {
+      stop(delegate, "exit-late");
+    }
+  });
+
+  it("starts the camera's next MAIN session in software after a fallback", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = fakeDelegate();
+    try {
+      await prepare(delegate, "first");
+      await start(delegate, "first");
+      procs[0]!.emit("exit", 244, null);
+      stop(delegate, "first");
+      await prepare(delegate, "second");
+      await start(delegate, "second");
+      expect(procs).toHaveLength(3);
+      expect(procs[2]!.args.join(" ")).toContain(`-i ${MAIN_URL}`);
+      expect(onVideoToolbox(procs[2])).toBe(false);
+    } finally {
+      stop(delegate, "first");
+      stop(delegate, "second");
+    }
+  });
+
+  it("decodes tiles in software and grants VideoToolbox on a reconfigure to full screen", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs } = fakeDelegate();
+    try {
+      await prepare(delegate, "tile");
+      await start(delegate, "tile", 854, 480);
+      expect(procs[0]!.args.join(" ")).toContain(`-i ${SUB_URL}`);
+      expect(onVideoToolbox(procs[0])).toBe(false);
+      await new Promise<void>((resolve) => {
+        delegate.handleStreamRequest({
+          type: "reconfigure",
+          sessionID: "tile",
+          video: { width: 1280, height: 720, fps: 30, max_bit_rate: 2000, rtcp_interval: 0.5 },
+        } as never, () => resolve());
+      });
+      expect(procs).toHaveLength(2);
+      expect(procs[1]!.args.join(" ")).toContain(`-i ${MAIN_URL}`);
+      expect(onVideoToolbox(procs[1])).toBe(true);
+    } finally {
+      stop(delegate, "tile");
+    }
+  });
+});
+
+describe.skipIf(process.platform === "darwin")("VideoToolbox fallback with a real ffmpeg that has no VideoToolbox", () => {
+  const dir = mkdtempSync(join(tmpdir(), "argus-vt-fallback-"));
+  const clip = join(dir, "main.mkv");
+  let socket: Socket;
+  let port: number;
+
+  beforeAll(async () => {
+    run([
+      "-f", "lavfi", "-i", "testsrc2=size=960x540:rate=25:duration=6",
+      "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-x265-params", "keyint=25:min-keyint=25:scenecut=0:bframes=0:log-level=error",
+      "-f", "matroska", clip,
+    ]);
+    socket = createSocket("udp4");
+    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", () => resolve()));
+    port = (socket.address() as { port: number }).port;
+  }, 60_000);
+
+  afterAll(() => {
+    socket.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("streams MAIN video after ffmpeg fails to open VideoToolbox", async () => {
+    const spawned: string[][] = [];
+    const spawnFn = ((_bin: string, args: string[], options: Parameters<typeof spawn>[2]) => {
+      const local = [...args];
+      local.splice(local.indexOf("-rtsp_transport"), 2);
+      const input = local.indexOf("-i");
+      local.splice(input, 2, "-re", "-i", clip);
+      spawned.push(args);
+      return spawn("ffmpeg", local, options);
+    }) as unknown as typeof spawn;
+    const delegate = new ArgusStreamingDelegate("Front R", SUB_URL, cache(), {
+      aspect: "16:9",
+      spawnFn,
+      verbose: false,
+      includeAudio: false,
+      mainStreamUrl: MAIN_URL,
+      hardwareDecode: "videotoolbox",
+    });
+    const forceStop = vi.fn();
+    delegate.controller = { forceStopStreamingSession: forceStop } as never;
+
+    let pictures = 0;
+    socket.on("message", (packet: Buffer) => {
+      const payloadType = packet[1]! & 0x7f;
+      if (payloadType >= 72 && payloadType <= 76) return;
+      if (packet[1]! & 0x80) pictures += 1;
+    });
+
+    const log = await capture(async () => {
+      await prepare(delegate, "real", port);
+      await start(delegate, "real");
+      const deadline = Date.now() + 20_000;
+      while (pictures < 30 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      stop(delegate, "real");
+    });
+
+    expect(spawned).toHaveLength(2);
+    expect(hasPair(spawned[0]!, "-hwaccel", "videotoolbox")).toBe(true);
+    expect(hasPair(spawned[1]!, "-hwaccel", "videotoolbox")).toBe(false);
+    expect(pictures).toBeGreaterThanOrEqual(30);
+    expect(forceStop).not.toHaveBeenCalled();
+    expect(fallbacks(log)).toEqual([{ sessionId: "real", reason: "exit", frames: 0 }]);
+  }, 60_000);
+});
