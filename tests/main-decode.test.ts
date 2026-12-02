@@ -327,6 +327,31 @@ describe("VideoToolbox fallback", () => {
     }
   });
 
+  it("respawns in software when VideoToolbox fails to open and ffmpeg decodes on one thread instead", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { delegate, procs, forceStop } = fakeDelegate();
+    try {
+      await prepare(delegate, "init");
+      await start(delegate, "init");
+      const log = await capture(async () => {
+        procs[0]!.stderr.write(
+          "[hevc @ 0x7f9c1c004a00] Failed setup for format videotoolbox_vld: hwaccel initialisation returned error.\n",
+        );
+        frames(procs[0]!, 11);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(procs[0]!.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(procs).toHaveLength(2);
+      expect(onVideoToolbox(procs[1])).toBe(false);
+      expect(procs[1]!.args.join(" ")).not.toContain("low_delay");
+      expect(forceStop).not.toHaveBeenCalled();
+      expect(fallbacks(log)).toEqual([{ sessionId: "init", reason: "init", frames: 0 }]);
+      expect(log).not.toContain('"event":"live_session_first_frame"');
+    } finally {
+      stop(delegate, "init");
+    }
+  });
+
   it("keeps a VideoToolbox session that keeps sending pictures", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const { delegate, procs } = fakeDelegate();
