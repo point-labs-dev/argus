@@ -653,7 +653,8 @@ export function runFrozenBenchmarks(logContents: string): { lines: string[]; fai
   }
 
   const metrics: MetricLine[] = [
-    latencyLine("hksv_first_fragment_p50", recordingSamples, 50, HKSV_P50_MS, HKSV_P50_TOLERANCE_MS, 2650, fixtureSha),
+    // Peter accepted a first saved clip at about 4s (2026-12-02). The half-baseline 2650ms target is dropped.
+    latencyLine("hksv_first_fragment_p50", recordingSamples, 50, HKSV_P50_MS, HKSV_P50_TOLERANCE_MS, 4000, fixtureSha),
     latencyLine("live_first_frame_p50", liveSamples, 50, LIVE_P50_MS, LIVE_MS_TOLERANCE, 650, fixtureSha),
     latencyLine("live_first_frame_p95", liveSamples, 95, LIVE_P95_MS, LIVE_MS_TOLERANCE, 2100, fixtureSha),
     overLine(liveSamples, fixtureSha),
