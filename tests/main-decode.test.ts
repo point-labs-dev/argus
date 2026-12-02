@@ -232,11 +232,13 @@ describe("software MAIN decode on a Front R-shaped main", () => {
   beforeAll(() => {
     // A camera encoder, unlike x265's default, does not turn on WPP. Without
     // it, HEVC has no slice threads, so frame threads are the only parallelism.
+    // From ffmpeg 8, -fflags nobuffer drops the packets read while probing, and
+    // on a file the first of those is the IDR, so the clip needs a second GOP.
     run([
       "-f", "lavfi", "-i", "testsrc2=size=4512x2512:rate=25:duration=3",
       "-vf", "noise=alls=12:allf=t",
       "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-      "-x265-params", "keyint=100:min-keyint=100:scenecut=0:bframes=0:wpp=0:bitrate=8000:vbv-maxrate=8000:vbv-bufsize=16000:log-level=error",
+      "-x265-params", "keyint=25:min-keyint=25:scenecut=0:bframes=0:wpp=0:bitrate=8000:vbv-maxrate=8000:vbv-bufsize=16000:log-level=error",
       "-f", "matroska", clip,
     ]);
   }, 120_000);
@@ -255,8 +257,10 @@ describe("software MAIN decode on a Front R-shaped main", () => {
     expect(result.status, result.stderr).toBe(0);
     const bench = result.stderr.match(/utime=([\d.]+)s stime=([\d.]+)s rtime=([\d.]+)s/);
     if (!bench) throw new Error(`no -benchmark line\n${result.stderr}`);
+    const pictures = Number([...result.stderr.matchAll(/frame=\s*(\d+)/g)].at(-1)?.[1] ?? 0);
     const cores = (Number(bench[1]) + Number(bench[2])) / Number(bench[3]);
-    console.log(`front_r_main_decode flags="${flags.join(" ")}" cores=${cores.toFixed(2)} rtime=${bench[3]}s`);
+    console.log(`front_r_main_decode flags="${flags.join(" ")}" pictures=${pictures} cores=${cores.toFixed(2)} rtime=${bench[3]}s`);
+    expect(pictures, result.stderr).toBeGreaterThanOrEqual(40);
     expect(cores).toBeGreaterThan(1.4);
   }, 60_000);
 });
