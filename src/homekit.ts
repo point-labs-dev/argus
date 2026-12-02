@@ -316,10 +316,11 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   const analyzeArgs = ["-probesize", "100000", "-analyzeduration", "50000"];
 
   // Decode. A sub is small H.264 and decodes in software with low_delay.
-  // Front L and Front R mains are 4512x2512 HEVC at 25 fps. In software on the
-  // Mini they decoded about 11 pictures a second (12/1 field log), so on the
-  // Mac mains that size decode on VideoToolbox (see liveHardwareDecode and
-  // SOFTWARE_DECODE_MAX_MAIN_PIXELS). VideoToolbox decode sessions are a
+  // Front L and Front R mains are 4512x2512 HEVC, Backyard Left's 3840x2160.
+  // On the Mini one software thread decodes the 12MP main at about 14 pictures
+  // a second (HM, 12/2), below the 19.7 Front L's channel delivers, so on the
+  // Mac mains above 2560x1920 decode on VideoToolbox (see liveHardwareDecode
+  // and SOFTWARE_DECODE_MAX_MAIN_PIXELS). VideoToolbox decode sessions are a
   // finite pool: on 2026-06-12 an Apple TV grid of six MAIN sessions plus HKSV
   // starved it. ffmpeg itself falls back to software only when the session
   // fails to open, and then still decodes on one thread, so the delegate
@@ -525,8 +526,9 @@ export const HW_DECODE_STALL_MS = 3000;
 export const HW_DECODE_COOLDOWN_MS = 10 * 60 * 1000;
 /**
  * Software decode of a 2560x1920 main measured about 0.3 core (2026-06-12).
- * Only larger mains take a VideoToolbox session: the pool is finite, and an
- * Apple TV grid puts six cameras on MAIN at once.
+ * Only larger mains take a VideoToolbox session, because the pool is finite.
+ * In the measured fleet that is Backyard Left, Front L and Front R, the three
+ * cameras an Apple TV grid puts on MAIN at once.
  */
 export const SOFTWARE_DECODE_MAX_MAIN_PIXELS = 2560 * 1920;
 
