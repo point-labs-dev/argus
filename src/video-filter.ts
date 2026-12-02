@@ -57,3 +57,40 @@ export function buildLiveVideoFilter(input: LiveVideoFilterInput): string {
   if (!input.holdForKeyframe) return scale;
   return `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`;
 }
+
+export interface PixelSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Largest even width and height that fit inside the box and keep the source
+ * aspect. scale_vt has no aspect option, so the caller computes the size.
+ * 4512x2512 into 1280x720 is 1280x712. 3840x2160 into 1280x720 is 1280x720.
+ */
+export function fitEvenInside(source: PixelSize, box: PixelSize): PixelSize {
+  const widthLimited = source.width * box.height >= source.height * box.width;
+  if (widthLimited) {
+    const width = box.width - (box.width % 2);
+    const raw = Math.floor((source.height * width) / source.width);
+    return { width, height: raw - (raw % 2) };
+  }
+  const height = box.height - (box.height % 2);
+  const raw = Math.floor((source.width * height) / source.height);
+  return { width: raw - (raw % 2), height };
+}
+
+export interface VideotoolboxDownloadFilterInput {
+  source: PixelSize;
+  width: number;
+  height: number;
+  holdForKeyframe?: boolean;
+}
+
+/** VideoToolbox frames down to yuv420p inside the HomeKit box. ffmpeg-homebridge 8.0 rejects hwaccel output format `videotoolbox`. */
+export function buildVideotoolboxDownloadFilter(input: VideotoolboxDownloadFilterInput): string {
+  const fitted = fitEvenInside(input.source, { width: input.width, height: input.height });
+  const scale = `scale_vt=w=${fitted.width}:h=${fitted.height},hwdownload,format=nv12,pad=${input.width}:${input.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`;
+  if (!input.holdForKeyframe) return scale;
+  return `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`;
+}

@@ -35,11 +35,10 @@ import {
   HW_DECODE_FIRST_FRAME_MS,
   HW_DECODE_STALL_MS,
   liveHardwareDecode,
-  liveHardwareEncode,
   type LiveFfmpegInput,
   SOFTWARE_DECODE_MAX_MAIN_PIXELS,
-  videotoolboxEncodeInitFailed,
 } from "../src/homekit.js";
+import { MAIN_CLOCK_START, MAIN_KEYFRAME_GATE } from "../src/video-filter.js";
 import { SnapshotCache } from "../src/snapshot-cache.js";
 
 const MAIN_URL = "rtsp://127.0.0.1:8554/front-r";
@@ -220,6 +219,7 @@ describe("MAIN decode args", () => {
   it("decodes a MAIN source on VideoToolbox when the session asks for it", () => {
     const flags = decodeFlags(buildLiveFfmpegArgs(liveInput({ hwDecode: "videotoolbox" }), false));
     expect(hasPair(flags, "-hwaccel", "videotoolbox"), flags.join(" ")).toBe(true);
+    expect(hasPair(flags, "-hwaccel_output_format", "videotoolbox_vld"), flags.join(" ")).toBe(true);
   });
 
   it("lets a software MAIN decode use frame threads", () => {
@@ -292,7 +292,7 @@ interface Proc extends EventEmitter {
 async function fakeDelegate(
   main: Size | null = FRONT_R_MAIN,
   camera: Camera = FRONT_R,
-  extra: { hardwareEncode?: "videotoolbox"; encodeFallback?: boolean } = {},
+  extra: { encodeFallback?: boolean } = {},
 ): Promise<{ delegate: ArgusStreamingDelegate; procs: Proc[]; forceStop: ReturnType<typeof vi.fn> }> {
   const procs: Proc[] = [];
   const spawnFn = vi.fn((_bin: string, args: string[]) => {
@@ -630,170 +630,158 @@ describe.skipIf(process.platform === "darwin")("VideoToolbox fallback with a rea
   }, 60_000);
 });
 
-function encodeFallbacks(log: string): Record<string, unknown>[] {
-  return log
-    .split("\n")
-    .map((line) => line.match(/ARGUS_TELEMETRY: (.+)$/)?.[1])
-    .filter((json): json is string => json !== undefined)
-    .map((json) => JSON.parse(json) as { event: string; metadata?: Record<string, unknown> })
-    .filter((entry) => entry.event === "live_encode_fallback")
-    .map((entry) => entry.metadata ?? {});
+function videoFilterOf(args: string[]): string {
+  const at = args.indexOf("-vf");
+  if (at < 0) throw new Error("args have no -vf");
+  return args[at + 1]!;
 }
 
-const onVtEncode = (proc: Proc | undefined): boolean => hasPair(proc?.args ?? [], "-c:v", "h264_videotoolbox");
+/** Encoder argv with the per-session -vf removed, so the bench tail can match it. */
+function encoderTail(args: string[]): string {
+  const start = args.indexOf("-c:v");
+  const end = args.indexOf("-payload_type");
+  const slice = args.slice(start, end);
+  const vf = slice.indexOf("-vf");
+  slice.splice(vf, 2);
+  return slice.join(" ");
+}
 
-describe("VideoToolbox encode for the three big mains", () => {
+function bigMainArgs(source: Size): string[] {
+  return buildLiveFfmpegArgs(
+    liveInput({
+      sourceTier: "main",
+      hwDecode: "videotoolbox",
+      softwareEncode: "ultrafast",
+      sourceSize: source,
+      video: { ...liveInput().video, maxBitrateKbps: 2000, level: "3.1" },
+    }),
+    false,
+  );
+}
+
+describe("big-main libx264 chain", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("encodes those mains with h264_videotoolbox Baseline, constant bitrate, and realtime off", () => {
+  it("decodes on videotoolbox_vld, scales with scale_vt, and keeps the 1s window inside the asked bitrate", () => {
+    const front = bigMainArgs(FRONT_R_MAIN);
+    const backyard = bigMainArgs({ width: 3840, height: 2160 });
+    for (const args of [front, backyard]) {
+      expect(args.join(" "), args.join(" ")).not.toContain("h264_videotoolbox");
+      expect(args).not.toContain("-realtime");
+      expect(args.filter((arg) => arg === "-r")).toHaveLength(1);
+      expect(hasPair(args, "-hwaccel", "videotoolbox")).toBe(true);
+      expect(hasPair(args, "-hwaccel_output_format", "videotoolbox_vld")).toBe(true);
+      expect(hasPair(args, "-c:v", "libx264")).toBe(true);
+      expect(hasPair(args, "-preset", "ultrafast")).toBe(true);
+      expect(hasPair(args, "-tune", "zerolatency")).toBe(true);
+      expect(hasPair(args, "-profile:v", "baseline")).toBe(true);
+      expect(hasPair(args, "-level", "3.1")).toBe(true);
+      expect(hasPair(args, "-pix_fmt", "yuv420p")).toBe(true);
+      expect(hasPair(args, "-color_range", "tv")).toBe(true);
+      expect(hasPair(args, "-bf", "0")).toBe(true);
+      expect(hasPair(args, "-r", "30")).toBe(true);
+      expect(hasPair(args, "-g", "120")).toBe(true);
+      expect(hasPair(args, "-keyint_min", "60")).toBe(true);
+      expect(hasPair(args, "-force_key_frames", "expr:eq(t,0)+gte(t,n_forced*2)")).toBe(true);
+      expect(args).toContain("dump_extra=freq=keyframe");
+      expect(hasPair(args, "-b:v", "1600k")).toBe(true);
+      expect(hasPair(args, "-maxrate", "1600k")).toBe(true);
+      expect(hasPair(args, "-bufsize", "400k")).toBe(true);
+      expect(1600 + 400).toBeLessThanOrEqual(2000);
+      expect(videoFilterOf(args).startsWith(`${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},`)).toBe(true);
+    }
+    expect(videoFilterOf(front)).toContain("scale_vt=w=1280:h=712,hwdownload,format=nv12,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p");
+    expect(videoFilterOf(backyard)).toContain("scale_vt=w=1280:h=720,hwdownload,format=nv12,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p");
+  });
+
+  it("uses CPU scale and the same rate math when VideoToolbox decode is off", () => {
     const args = buildLiveFfmpegArgs(
-      liveInput({ sourceTier: "main", hwDecode: "videotoolbox", hwEncode: "videotoolbox", video: { ...liveInput().video, maxBitrateKbps: 2000, level: "3.1" } }),
+      liveInput({
+        sourceTier: "main",
+        softwareEncode: "ultrafast",
+        video: { ...liveInput().video, maxBitrateKbps: 2000, level: "3.1" },
+      }),
       false,
     );
-    expect(hasPair(args, "-c:v", "h264_videotoolbox")).toBe(true);
-    expect(args).not.toContain("libx264");
-    expect(hasPair(args, "-profile:v", "baseline")).toBe(true);
-    expect(hasPair(args, "-level", "3.1")).toBe(true);
-    expect(hasPair(args, "-pix_fmt", "yuv420p")).toBe(true);
-    expect(hasPair(args, "-b:v", "2000k")).toBe(true);
-    expect(hasPair(args, "-maxrate", "2000k")).toBe(true);
-    expect(hasPair(args, "-bufsize", "4000k")).toBe(true);
-    expect(hasPair(args, "-constant_bit_rate", "1")).toBe(true);
-    expect(hasPair(args, "-realtime", "0")).toBe(true);
-    expect(args.join(" ")).not.toContain("-realtime 1");
-    expect(hasPair(args, "-allow_sw", "0")).toBe(true);
-    expect(args).not.toContain("-bf");
-    expect(args).not.toContain("-preset");
-    expect(args).toContain("dump_extra=freq=keyframe");
-    expect(hasPair(args, "-hwaccel", "videotoolbox")).toBe(true);
-  });
-
-  it("leaves libx264 in place for a sub, a capped tile, and a session that did not ask for hardware encode", () => {
-    const sub = liveInput({ inputUrl: SUB_URL, sourceTier: "sub", hwEncode: "videotoolbox" });
-    expect(buildLiveFfmpegArgs(sub).join(" ")).toContain("-c:v libx264");
-    expect(buildLiveFfmpegArgs(sub)).not.toContain("h264_videotoolbox");
-    const plain = buildLiveFfmpegArgs(liveInput({ sourceTier: "main" }), false);
-    expect(plain.join(" ")).toContain("-preset faster");
-    expect(plain).not.toContain("h264_videotoolbox");
-  });
-
-  it("uses ultrafast libx264, still Baseline and no B-frames, when software encode is requested", () => {
-    const args = buildLiveFfmpegArgs(liveInput({ sourceTier: "main", hwDecode: "videotoolbox", softwareEncode: "ultrafast" }), false);
-    expect(args.join(" ")).toContain("-c:v libx264");
+    expect(args.join(" ")).not.toContain("h264_videotoolbox");
+    expect(args).not.toContain("scale_vt");
+    expect(args).not.toContain("-hwaccel");
+    expect(videoFilterOf(args)).toContain("scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2");
     expect(hasPair(args, "-preset", "ultrafast")).toBe(true);
     expect(hasPair(args, "-profile:v", "baseline")).toBe(true);
     expect(hasPair(args, "-bf", "0")).toBe(true);
-    expect(hasPair(args, "-hwaccel", "videotoolbox")).toBe(true);
-    expect(args).not.toContain("h264_videotoolbox");
+    expect(hasPair(args, "-b:v", "1600k")).toBe(true);
+    expect(hasPair(args, "-maxrate", "1600k")).toBe(true);
+    expect(hasPair(args, "-bufsize", "400k")).toBe(true);
+    expect(1600 + 400).toBeLessThanOrEqual(2000);
   });
 
-  it("grants VideoToolbox encode on macOS only, and ARGUS_LIVE_HWENCODE=0 withdraws it without touching decode", () => {
-    expect(liveHardwareEncode("darwin", {})).toBe("videotoolbox");
-    expect(liveHardwareEncode("darwin", { ARGUS_LIVE_HWENCODE: "0" })).toBeUndefined();
-    expect(liveHardwareEncode("linux", {})).toBeUndefined();
-    expect(liveHardwareDecode("darwin", { ARGUS_LIVE_HWENCODE: "0" })).toBe("videotoolbox");
+  it("leaves a sub and a smaller main on the previous rate", () => {
+    const sub = buildLiveFfmpegArgs(liveInput({ inputUrl: SUB_URL, sourceTier: "sub" }));
+    expect(sub.join(" ")).toContain("-c:v libx264");
+    expect(sub.join(" ")).not.toContain("h264_videotoolbox");
+    expect(hasPair(sub, "-b:v", "2000k")).toBe(true);
+    expect(hasPair(sub, "-maxrate", "2000k")).toBe(true);
+    expect(hasPair(sub, "-bufsize", "4000k")).toBe(true);
+    const plain = buildLiveFfmpegArgs(liveInput({ sourceTier: "main" }), false);
+    expect(plain.join(" ")).toContain("-preset faster");
+    expect(hasPair(plain, "-bufsize", "4000k")).toBe(true);
+    expect(plain.join(" ")).not.toContain("h264_videotoolbox");
   });
 
-  it("does not treat a decode setup failure as an encode failure", () => {
-    expect(videotoolboxEncodeInitFailed("Failed setup for format videotoolbox_vld: hwaccel initialisation returned error.")).toBe(false);
-    expect(videotoolboxEncodeInitFailed("Error while opening encoder for output stream #0:0")).toBe(true);
-    expect(videotoolboxEncodeInitFailed("[h264_videotoolbox @ 0x1] Error setting option constant_bit_rate")).toBe(true);
-  });
-
-  it("selects VideoToolbox encode only for Backyard Left, Front L and Front R", async () => {
+  it("selects the chain only for Backyard Left, Front L and Front R", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const encoded: string[] = [];
     for (const camera of measuredFleet()) {
-      const { delegate, procs } = await fakeDelegate(camera.main, camera, {
-        hardwareEncode: "videotoolbox",
-        encodeFallback: true,
-      });
+      const { delegate, procs } = await fakeDelegate(camera.main, camera, { encodeFallback: true });
       await prepare(delegate, camera.name);
       await start(delegate, camera.name, camera.aspect === "16:9" ? 1280 : 640, camera.aspect === "16:9" ? 720 : 480);
-      if (onVtEncode(procs[0])) encoded.push(camera.name);
+      const args = procs[0]?.args ?? [];
+      expect(args.join(" "), camera.name).not.toContain("h264_videotoolbox");
+      if (args.join(" ").includes("scale_vt=") && hasPair(args, "-preset", "ultrafast")) encoded.push(camera.name);
       stop(delegate, camera.name);
     }
     expect(encoded).toEqual(["Backyard Left", "Front L", "Front R"]);
   });
 
-  it("falls back to ultrafast and keeps VideoToolbox decode when the encoder fails to open", async () => {
+  it("respawns a failed VideoToolbox decode on CPU scale with the same rate math", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs, forceStop } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, {
-      hardwareEncode: "videotoolbox",
-      encodeFallback: true,
-    });
+    const { delegate, procs, forceStop } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, { encodeFallback: true });
     try {
-      await prepare(delegate, "enc-init");
-      await start(delegate, "enc-init");
-      expect(onVtEncode(procs[0])).toBe(true);
-      const log = await capture(async () => {
-        procs[0]!.stderr.write("[h264_videotoolbox @ 0x1] Error while opening encoder\n");
-        await vi.advanceTimersByTimeAsync(0);
-      });
+      await prepare(delegate, "sw-decode");
+      await start(delegate, "sw-decode");
+      expect(videoFilterOf(procs[0]!.args)).toContain("scale_vt=w=1280:h=712");
+      expect(hasPair(procs[0]!.args, "-hwaccel_output_format", "videotoolbox_vld")).toBe(true);
+      procs[0]!.stderr.write("Failed setup for format videotoolbox_vld: hwaccel initialisation returned error.\n");
+      await vi.advanceTimersByTimeAsync(0);
       expect(procs).toHaveLength(2);
-      expect(onVtEncode(procs[1])).toBe(false);
+      expect(procs[1]!.args.join(" ")).not.toContain("h264_videotoolbox");
+      expect(procs[1]!.args).not.toContain("scale_vt");
+      expect(procs[1]!.args).not.toContain("-hwaccel");
+      expect(videoFilterOf(procs[1]!.args)).toContain("scale=1280:720:force_original_aspect_ratio=decrease");
       expect(hasPair(procs[1]!.args, "-preset", "ultrafast")).toBe(true);
-      expect(onVideoToolbox(procs[1])).toBe(true);
+      expect(hasPair(procs[1]!.args, "-b:v", "1600k")).toBe(true);
+      expect(hasPair(procs[1]!.args, "-maxrate", "1600k")).toBe(true);
+      expect(hasPair(procs[1]!.args, "-bufsize", "400k")).toBe(true);
       expect(forceStop).not.toHaveBeenCalled();
-      expect(encodeFallbacks(log)).toEqual([{ sessionId: "enc-init", reason: "init", frames: 0 }]);
     } finally {
-      stop(delegate, "enc-init");
+      stop(delegate, "sw-decode");
     }
   });
 
-  it("falls back to ultrafast and keeps VideoToolbox decode when the encoder stalls", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, {
-      hardwareEncode: "videotoolbox",
-      encodeFallback: true,
-    });
-    try {
-      await prepare(delegate, "enc-stall");
-      await start(delegate, "enc-stall");
-      const log = await capture(async () => {
-        await vi.advanceTimersByTimeAsync(HW_DECODE_FIRST_FRAME_MS);
-      });
-      expect(procs).toHaveLength(2);
-      expect(hasPair(procs[1]!.args, "-preset", "ultrafast")).toBe(true);
-      expect(onVideoToolbox(procs[1])).toBe(true);
-      expect(encodeFallbacks(log)).toEqual([{ sessionId: "enc-stall", reason: "stall", frames: 0 }]);
-    } finally {
-      stop(delegate, "enc-stall");
-    }
-  });
-
-  it("names the VideoToolbox encode lines in the Mini bench, and keeps the libx264 lines", () => {
+  it("copies the live encoder tail into the Mini bench", () => {
     const script = readFileSync(new URL("../scripts/mini-live-bench.sh", import.meta.url), "utf8");
-    for (const line of [
-      "pr60_vt_encode_full_chain",
-      "pr60_sw_encode_fallback_full_chain",
-      "concurrent_vt_encode_full_chain",
-      "pr60_videotoolbox_full_chain",
-      "pr60_software_full_chain",
-      "concurrent_videotoolbox_full_chain",
-    ]) {
-      expect(script, line).toContain(line);
-    }
-    expect(script).toContain("-realtime 0");
+    const tail = encoderTail(bigMainArgs(FRONT_R_MAIN));
+    expect(script).toContain(tail);
+    expect(script).toContain("videotoolbox_vld");
+    expect(script).toContain("scale_vt=w=");
+    expect(script).toContain("pr60_live_full_chain");
+    expect(script).toContain("concurrent_live_full_chain");
+    expect(script).toContain("pr60_live_software_decode_full_chain");
+    expect(script).not.toContain("h264_videotoolbox");
     expect(script).not.toContain("-realtime 1");
-    expect(script).toContain("-preset ultrafast");
     expect(script).toContain("-preset faster");
-  });
-
-  it("uses the ultrafast fallback, not VideoToolbox encode, when the kill switch is off", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const { delegate, procs } = await fakeDelegate(FRONT_R_MAIN, FRONT_R, { encodeFallback: true });
-    try {
-      await prepare(delegate, "killed");
-      await start(delegate, "killed");
-      expect(onVtEncode(procs[0])).toBe(false);
-      expect(hasPair(procs[0]!.args, "-preset", "ultrafast")).toBe(true);
-      expect(hasPair(procs[0]!.args, "-profile:v", "baseline")).toBe(true);
-      expect(onVideoToolbox(procs[0])).toBe(true);
-    } finally {
-      stop(delegate, "killed");
-    }
   });
 });

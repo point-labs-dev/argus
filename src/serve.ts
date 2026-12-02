@@ -12,7 +12,7 @@ import { warnShortPasswords } from "./reolink.js";
 import { loadArgusConfig, type ArgusConfig, type CameraConfig } from "./config.js";
 import { buildGo2RtcStreamNames } from "./go2rtc.js";
 import { startGo2Rtc, type Go2RtcSupervisor } from "./go2rtc-supervisor.js";
-import { createCameraAccessory, getHapBindAddress, liveHardwareDecode, liveHardwareEncode } from "./homekit.js";
+import { createCameraAccessory, getHapBindAddress, liveHardwareDecode } from "./homekit.js";
 import { subServesUpTo } from "./homekit/session-policy.js";
 import { MotionMonitor, writeMotionPollError, type MotionEdge } from "./motion.js";
 import { parseJpegDimensions, SnapshotCache } from "./snapshot-cache.js";
@@ -144,9 +144,8 @@ export async function startArgusServer(
       const videoMode =
         process.env.ARGUS_LIVE_COPY === "1" && liveResolution ? "copy" : "transcode";
       const hardwareDecode = mainStreamUrl ? liveHardwareDecode() : undefined;
-      const hardwareEncode = mainStreamUrl ? liveHardwareEncode() : undefined;
       const fullScreenSource = mainStreamUrl
-        ? `main above ${subServesUpTo(liveResolution?.width)} wide, ${hardwareDecode ? "VideoToolbox decode above 2560x1920" : "software decode"}, ${hardwareEncode ? "VideoToolbox encode on those mains" : "ultrafast encode fallback on those mains"}`
+        ? `main above ${subServesUpTo(liveResolution?.width)} wide, ${hardwareDecode ? "VideoToolbox decode above 2560x1920" : "software decode"}, ultrafast libx264 on those mains`
         : "sub";
       process.stdout.write(
         `[argus ${camera.name}] live mode: ${videoMode}${videoMode === "transcode" ? ` (full-screen source: ${fullScreenSource})` : ""}\n`,
@@ -162,7 +161,6 @@ export async function startArgusServer(
         ...(mainStreamUrl ? { mainStreamUrl } : {}),
         ...(hardwareDecode ? { hardwareDecode } : {}),
         ...(mainStreamUrl ? { encodeFallback: true } : {}),
-        ...(hardwareEncode ? { hardwareEncode } : {}),
         ...(liveResolution ? { liveResolution } : {}),
       });
       setMotionByCamera.set(camera.name, setMotion);
