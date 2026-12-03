@@ -84,8 +84,8 @@ import {
 import type { CameraAspect, CameraConfig } from "./config.js";
 import { prepareAnswer } from "./homekit/prepare-answer.js";
 import { ArgusRecordingDelegate, buildRecordingOptions } from "./recording.js";
-import { buildLiveVideoFilter } from "./video-filter.js";
-import type { SnapshotCache, SnapshotProfile } from "./snapshot-cache.js";
+import { buildLiveVideoFilter, buildVideotoolboxDownloadFilter } from "./video-filter.js";
+import { parseJpegDimensions, type SnapshotCache, type SnapshotProfile } from "./snapshot-cache.js";
 import { emitSpan, emitTelemetry } from "./telemetry.js";
 import { emitTiming } from "./timing.js";
 import type { MotionEdge } from "./motion.js";
@@ -175,6 +175,15 @@ export interface LiveFfmpegInput {
    * Omit this for a sub session. The scale filter stays as it is.
    */
   sourceTier?: "main" | "sub";
+  /** "videotoolbox" decodes a MAIN source on the Mac's media engine. A sub ignores it. */
+  hwDecode?: "videotoolbox";
+  /**
+   * Polled main still. scale_vt has no aspect option, so a VideoToolbox decode
+   * sizes the scale from this. Absent on the software-decode fallback.
+   */
+  sourceSize?: { width: number; height: number };
+  /** Big-main libx264. ultrafast, with the VBV ceiling in libx264EncodeArgs. */
+  softwareEncode?: "ultrafast";
   audio: {
       port: number;
       localRtcpPort: number;
@@ -200,6 +209,40 @@ export interface LiveFfmpegInput {
  * Restored floors: 720p→2000k, 1080p→3000k, tiles→600k. Sharpness delta:
  * 600k@854×480 >> 299k@854×480 (1.3.13 mush).
  */
+export function libx264EncodeArgs(
+  video: LiveFfmpegInput["video"],
+  videoFilter: string,
+  hiResSession: boolean,
+  softwareEncode: LiveFfmpegInput["softwareEncode"],
+  keyframeArgs: string[],
+): string[] {
+  return [
+    "-c:v", "libx264",
+    "-preset", softwareEncode === "ultrafast" ? "ultrafast" : hiResSession ? "faster" : "veryfast",
+    "-tune", "zerolatency",
+    "-profile:v", "baseline",
+    "-level", video.level,
+    "-pix_fmt", "yuv420p",
+    "-color_range", "tv",
+    "-r", String(video.fps),
+    "-vf", videoFilter,
+    "-bf", "0",
+    ...keyframeArgs,
+    ...vbvRateArgs(video.maxBitrateKbps, softwareEncode === "ultrafast"),
+    "-bsf:v", "dump_extra=freq=keyframe",
+  ];
+}
+
+function vbvRateArgs(askedKbps: number, ceiling: boolean): string[] {
+  if (!ceiling) {
+    return ["-b:v", `${askedKbps}k`, "-bufsize", `${askedKbps * 2}k`, "-maxrate", `${askedKbps}k`];
+  }
+  // libx264 VBV lets any 1 s window reach maxrate + bufsize, so this keeps every 1 s window <= the asked bitrate by construction.
+  const videoBitrate = Math.floor((askedKbps * 4) / 5);
+  const buffer = askedKbps - videoBitrate;
+  return ["-b:v", `${videoBitrate}k`, "-bufsize", `${buffer}k`, "-maxrate", `${videoBitrate}k`];
+}
+
 export function effectiveBitrateKbps(width: number, height: number, negotiatedKbps: number): number {
   // Community-proven LAN floors (Scrypted-class) — d094a53 after 3500k WiFi hang
   const pixels = width * height;
@@ -252,13 +295,6 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   const boxWidth = video.width;
   const boxHeight = video.height;
 
-  // Everything transcoded goes through libx264 capped-CRF: constant visual
-  // quality up to the bitrate cap, easy scenes undershoot, motion gets the
-  // full budget — steadier-looking than chasing a CBR target. (The
-  // h264_videotoolbox hardware encoder was tried 2026-06-12 and reverted same
-  // day: its -realtime rate control visibly pulses at 2.5-4Mbps. Revisit a
-  // zero-copy VT pipeline on the Mac mini only if CPU becomes the constraint.)
-  //
   // Output shaping:
   // - Never exceed the negotiated dimensions. Oversize is what controllers kill sessions over.
   // - HomeKit needs periodic IDRs and no B-frames, or the iOS client waits
@@ -266,45 +302,27 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   // - HomeKit also needs in-band SPS/PPS on every keyframe for reliable decode/unlock.
   //   dump_extra=freq=keyframe injects parameter sets before each IDR so dropped initial
   //   packets or strict in-band requirements don't prevent picture unlock.
+  // - libx264 encodes every session. A big MAIN uses ultrafast and the VBV ceiling.
+  const holdForKeyframe = input.sourceTier === "main";
+  const videoFilter =
+    holdForKeyframe && input.hwDecode === "videotoolbox" && input.sourceSize
+      ? buildVideotoolboxDownloadFilter({
+          source: input.sourceSize,
+          width: boxWidth,
+          height: boxHeight,
+          holdForKeyframe,
+        })
+      : buildLiveVideoFilter({
+          width: boxWidth,
+          height: boxHeight,
+          aspect: input.aspect,
+          fit: input.aspect === "4:3" ? "crop" : "pad",
+          holdForKeyframe,
+        });
   const videoCodecArgs =
     videoMode === "copy"
       ? ["-c:v", "copy"]
-      : [
-          "-c:v", "libx264",
-          // ≥720p is now EVERY session (hi-res-only ladder): spend more encoder
-          // effort and quality there — "faster" buys ~10% bitrate efficiency
-          // over veryfast and an M-series core does 1080p30 several times over.
-          "-preset", hiResSession ? "faster" : "veryfast",
-          "-tune", "zerolatency",
-          // Force Baseline profile for Apple Home compatibility. Field evidence
-          // (2026-10-01): High with dump_extra → "No Response". Baseline is the
-          // Home-friendly unlock path. We advertise only Baseline in HAP.
-          "-profile:v", "baseline",
-          "-level", video.level,
-          "-pix_fmt", "yuv420p",
-          "-color_range", "tv",
-          "-r", String(video.fps),
-          "-vf", buildLiveVideoFilter({
-            width: boxWidth,
-            height: boxHeight,
-            aspect: input.aspect,
-            fit: input.aspect === "4:3" ? "crop" : "pad",
-            holdForKeyframe: input.sourceTier === "main",
-          }),
-          "-bf", "0",
-          ...keyframeArgs,
-          // CBR-style encoding (camera-ffmpeg pattern): -b:v sets target bitrate.
-          // Firmware 1.3.5 switches from CRF+maxrate to match working HomeKit stacks.
-          // CRF+cap can produce burstier NAL timing at 299k/720p than CBR recipes
-          // HomeKit ecosystems validate against. Field evidence: CRF failed unlock.
-          "-b:v", `${video.maxBitrateKbps}k`,
-          "-bufsize", `${video.maxBitrateKbps * 2}k`,
-          "-maxrate", `${video.maxBitrateKbps}k`,
-          // Inject SPS/PPS before every keyframe (in-band parameter sets). HomeKit may
-          // need this to unlock picture: if initial extradata packets drop or device
-          // requires in-band params per IDR, out-of-band-only SPS/PPS → forever spinner.
-          "-bsf:v", "dump_extra=freq=keyframe",
-        ];
+      : libx264EncodeArgs(video, videoFilter, hiResSession, input.softwareEncode, keyframeArgs);
 
   // Cap RTSP stream analysis: FFmpeg's default ~5s runs past HomeKit's stream-start
   // window (spinner → "No Response"). REDUCED to 50ms (from 100ms, originally 200ms):
@@ -312,6 +330,25 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   // few packets. 50ms is standard for low-latency transcoding and measured stable on warm
   // starts. Cuts ~50ms from startup path. Still fails fast on cold/missing streams.
   const analyzeArgs = ["-probesize", "100000", "-analyzeduration", "50000"];
+
+  // Decode. A sub is small H.264 and decodes in software with low_delay.
+  // Front L and Front R mains are 4512x2512 HEVC, Backyard Left's 3840x2160.
+  // On the Mini one software thread decodes the 12MP main at about 14 pictures
+  // a second (HM, 12/2), below the 19.7 Front L's channel delivers, so on the
+  // Mac mains above 2560x1920 decode on VideoToolbox (see liveHardwareDecode
+  // and SOFTWARE_DECODE_MAX_MAIN_PIXELS). VideoToolbox decode sessions are a
+  // finite pool: on 2026-06-12 an Apple TV grid of six MAIN sessions plus HKSV
+  // starved it. ffmpeg itself falls back to software only when the session
+  // fails to open, and then still decodes on one thread, so the delegate
+  // respawns a failed VideoToolbox session in software. Software MAIN decode
+  // drops low_delay, which turns off HEVC frame threading and, on a stream
+  // without WPP, pins the decode to one core.
+  const mainTier = input.sourceTier === "main";
+  const lowDelayArgs = mainTier && input.hwDecode === undefined ? [] : ["-flags", "low_delay"];
+  const hwDecodeArgs =
+    mainTier && input.hwDecode === "videotoolbox"
+      ? ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]
+      : [];
 
   const videoArgs = [
     "-hide_banner",
@@ -323,18 +360,11 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
     // discard corrupt packets and regenerate timestamps rather than aborting.
     // +flush_packets ensures immediate transmission (critical for HomeKit real-time).
     "-fflags", "+discardcorrupt+genpts+nobuffer+flush_packets",
-    "-flags", "low_delay",
+    ...lowDelayArgs,
     // Zero muxing delay for real-time RTP streaming (no buffering).
     "-max_delay", "0",
     ...analyzeArgs,
-    // SOFTWARE decode only. -hwaccel videotoolbox was tried 2026-06-12 and
-    // killed the first real ≥720p phone session: VideoToolbox decode sessions
-    // are a finite pool, and with the Apple TV grid (6 concurrent sessions) +
-    // HKSV recordings competing, per-picture decode fails continuously — and
-    // ffmpeg only falls back to software when INIT fails, not mid-stream — so
-    // the viewer gets zero frames (spinner → "not responding", controller
-    // STOP at 30s). Software decode of a 2560x1920 main is ~0.3 core and
-    // never exhausts.
+    ...hwDecodeArgs,
     "-rtsp_transport", "tcp",
     "-err_detect", "ignore_err",
     "-i", inputUrl,
@@ -471,10 +501,20 @@ interface RtcpAfterFrameBaseline {
   count: number;
 }
 
+/** "fallback" is a VideoToolbox session respawned with software decode. */
+type LiveSpawn = "start" | "reconfigure" | "fallback";
+
 interface RtcpAfterFrameWindow {
   sessionId: string;
-  spawn: "start" | "reconfigure";
+  spawn: LiveSpawn;
   baselines: RtcpAfterFrameBaseline[];
+}
+
+/** The VideoToolbox spawn a session is watching, and the highest frame= it has sent. */
+interface HardwareDecodeWatch {
+  ffmpeg: ChildProcess;
+  frames: number;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface ActiveSession {
@@ -482,6 +522,7 @@ interface ActiveSession {
   noRtcpConsumerTimer?: ReturnType<typeof setTimeout>;
   rtcpSockets?: ObservableRtcpSocket[];
   rtcpWindow?: RtcpAfterFrameWindow;
+  hwDecodeWatch?: HardwareDecodeWatch;
   ffmpeg?: ChildProcess;
   ended?: boolean;
   exited?: boolean;
@@ -495,6 +536,28 @@ interface WrappedForceStop {
 }
 
 export const NO_RTCP_CONSUMER_ABANDON_MS = 15 * 60 * 1000;
+
+/** A VideoToolbox session's wait for its first picture: the NVR's 4s GOP plus margin. */
+export const HW_DECODE_FIRST_FRAME_MS = 6000;
+/** After its first picture, a VideoToolbox session that sends nothing this long falls back. */
+export const HW_DECODE_STALL_MS = 3000;
+/** After a fallback, the camera's MAIN sessions start in software this long. */
+export const HW_DECODE_COOLDOWN_MS = 10 * 60 * 1000;
+/**
+ * Software decode of a 2560x1920 main measured about 0.3 core (2026-06-12).
+ * Only larger mains take a VideoToolbox session, because the pool is finite.
+ * In the measured fleet that is Backyard Left, Front L and Front R, the three
+ * cameras an Apple TV grid puts on MAIN at once.
+ */
+export const SOFTWARE_DECODE_MAX_MAIN_PIXELS = 2560 * 1920;
+
+/** MAIN sessions decode on VideoToolbox on macOS. ARGUS_LIVE_HWDECODE=0 keeps them in software. */
+export function liveHardwareDecode(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): "videotoolbox" | undefined {
+  return platform === "darwin" && env.ARGUS_LIVE_HWDECODE !== "0" ? "videotoolbox" : undefined;
+}
 
 export interface StreamingDelegateOptions {
   /** Which stream's stills to serve for HomeKit snapshot requests. Default "sub". */
@@ -534,6 +597,17 @@ export interface StreamingDelegateOptions {
   /** Injectable spawn for tests. */
   spawnFn?: typeof spawn;
   aspect: CameraAspect;
+  /**
+   * Decode MAIN sessions above SOFTWARE_DECODE_MAX_MAIN_PIXELS on VideoToolbox.
+   * Serve sets it from liveHardwareDecode. A session that fails to open, exits
+   * or stalls on it respawns with software decode.
+   */
+  hardwareDecode?: "videotoolbox";
+  /**
+   * Big mains (above SOFTWARE_DECODE_MAX_MAIN_PIXELS) encode with ultrafast
+   * libx264 and the VBV ceiling. Serve sets this for every camera with a main URL.
+   */
+  encodeFallback?: boolean;
 }
 
 /**
@@ -577,6 +651,9 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
   private readonly mainStreamUrl?: string;
   private readonly bindAddress?: string;
   private readonly spawnFn: typeof spawn;
+  private readonly hardwareDecode: "videotoolbox" | undefined;
+  private hardwareDecodeBlockedUntil = 0;
+  private readonly encodeFallback: boolean;
 
   public constructor(
     public readonly cameraName: string,
@@ -597,6 +674,8 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (options.mainStreamUrl !== undefined) this.mainStreamUrl = options.mainStreamUrl;
     if (options.bindAddress !== undefined) this.bindAddress = options.bindAddress;
     this.spawnFn = options.spawnFn ?? spawn;
+    this.hardwareDecode = options.hardwareDecode;
+    this.encodeFallback = options.encodeFallback === true;
 
     // Initialize policy engine with configuration
     const capWidth = process.env.ARGUS_LIVE_CAP ? parseInt(process.env.ARGUS_LIVE_CAP, 10) : 854;
@@ -780,7 +859,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       controllerAddress: liveInput.targetAddress,
     });
 
-    const next: LiveFfmpegInput = {
+    const next = this.withHardware({
       ...liveInput,
       inputUrl: plan.policy.source.streamUrl,
       sourceTier: plan.policy.source.tier,
@@ -791,7 +870,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
         fps: request.video.fps,
         maxBitrateKbps: plan.policy.encode.bitrateKbps,
       },
-    };
+    });
 
     this.logLine(
       `HomeKit reconfigure: asked=${request.video.width}x${request.video.height}@${request.video.fps} ` +
@@ -810,11 +889,15 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     this.spawnLiveForReconfigure(request.sessionID, session, next);
   }
 
-  /** Spawn FFmpeg for RECONFIGURE (updates state machine via reconfigure() instead of start()). */
+  /**
+   * Respawn FFmpeg inside a streaming session, for RECONFIGURE or a VideoToolbox
+   * fallback (updates state machine via reconfigure() instead of start()).
+   */
   private spawnLiveForReconfigure(
     sessionID: string,
     session: ActiveSession,
     liveInput: LiveFfmpegInput,
+    spawnKind: "reconfigure" | "fallback" = "reconfigure",
   ): void {
     const args = buildLiveFfmpegArgs(liveInput, this.includeAudio);
 
@@ -828,6 +911,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
 
     // Use state machine's reconfigure() to update live input and ffmpeg
     session.stateMachine.reconfigure(liveInput, ffmpeg);
+    this.watchHardwareDecode(session, sessionID, ffmpeg, liveInput);
 
     // Detect first frame (same as spawnLive)
     let firstFrameEmitted = false;
@@ -838,10 +922,12 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       if (stderrBuffer.length > 5) stderrBuffer.shift();
       
       log(`ffmpeg: ${text.trimEnd()}`);
+      this.noteDecodedFrames(session, sessionID, ffmpeg, text);
+      if (session.ffmpeg !== ffmpeg) return;
       
       if (!firstFrameEmitted && /^frame=([1-9]\d*)$/m.test(text)) {
         firstFrameEmitted = true;
-        this.beginRtcpAfterFirstFrame(session, sessionID, "reconfigure");
+        this.beginRtcpAfterFirstFrame(session, sessionID, spawnKind);
         emitTelemetry(this.cameraName, "live_session_first_frame", { sessionId: sessionID });
         emitTiming({ stage: "live_first_frame", camera: this.cameraName, sessionId: sessionID });
       }
@@ -937,9 +1023,9 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       },
     };
     
-    const liveInput: LiveFfmpegInput = this.bindAddress
-      ? { ...liveInputBase, localAddress: this.bindAddress }
-      : liveInputBase;
+    const liveInput = this.withHardware(
+      this.bindAddress ? { ...liveInputBase, localAddress: this.bindAddress } : liveInputBase,
+    );
 
     this.spawnLive(request.sessionID, session, liveInput, callback);
   }
@@ -980,6 +1066,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       ...(audioReturnSocket && { audioReturnSocket: audioReturnSocket.getSocket() }),
     };
     session.stateMachine.start(streamingData);
+    this.watchHardwareDecode(session, sessionID, ffmpeg, liveInput);
     const rtcpSockets = [videoReturnSocket];
     if (audioReturnSocket) rtcpSockets.push(audioReturnSocket);
     session.rtcpSockets = rtcpSockets;
@@ -999,6 +1086,8 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
       if (stderrBuffer.length > 5) stderrBuffer.shift();
       
       log(`ffmpeg: ${text.trimEnd()}`);
+      this.noteDecodedFrames(session, sessionID, ffmpeg, text);
+      if (session.ffmpeg !== ffmpeg) return;
       
       // Parse progress format: "frame=N" on its own line. Detect frame≥1 (frame=0 is the
       // pre-encode state; frame=1 means first packet encoded and sent).
@@ -1066,10 +1155,110 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (this.endSession(sessionID)) this.notifyHomeKit(sessionID);
   }
 
+  /**
+   * Grant VideoToolbox to a MAIN input whose polled still is larger than
+   * software decode keeps up with, unless a recent fallback on this camera
+   * withdrew it.
+   */
+  private withDecode(liveInput: LiveFfmpegInput): LiveFfmpegInput {
+    const { hwDecode: _granted, sourceSize: _size, ...software } = liveInput;
+    if (liveInput.sourceTier !== "main" || this.hardwareDecode === undefined) return software;
+    if (Date.now() < this.hardwareDecodeBlockedUntil) return software;
+    const still = this.snapshots.get(this.cameraName, "main");
+    const size = still && parseJpegDimensions(still.buffer);
+    if (!size || size.width * size.height <= SOFTWARE_DECODE_MAX_MAIN_PIXELS) return software;
+    return { ...software, hwDecode: this.hardwareDecode, sourceSize: size };
+  }
+
+  /** A MAIN whose polled still is above the software-decode cutoff. */
+  private bigMain(liveInput: LiveFfmpegInput): boolean {
+    if (liveInput.sourceTier !== "main" || liveInput.videoMode === "copy") return false;
+    const still = this.snapshots.get(this.cameraName, "main");
+    const size = still && parseJpegDimensions(still.buffer);
+    return Boolean(size && size.width * size.height > SOFTWARE_DECODE_MAX_MAIN_PIXELS);
+  }
+
+  /** Big mains encode ultrafast libx264 at the VBV ceiling. Decode is left as withDecode set it. */
+  private withEncode(liveInput: LiveFfmpegInput): LiveFfmpegInput {
+    const { softwareEncode: _software, ...rest } = liveInput;
+    if (!this.encodeFallback || !this.bigMain(rest)) return rest;
+    return { ...rest, softwareEncode: "ultrafast" };
+  }
+
+  private withHardware(liveInput: LiveFfmpegInput): LiveFfmpegInput {
+    return this.withEncode(this.withDecode(liveInput));
+  }
+
+  private watchHardwareDecode(
+    session: ActiveSession,
+    sessionID: string,
+    ffmpeg: ChildProcess,
+    liveInput: LiveFfmpegInput,
+  ): void {
+    this.clearHardwareDecodeWatch(session);
+    if (liveInput.hwDecode === undefined) return;
+    session.hwDecodeWatch = {
+      ffmpeg,
+      frames: 0,
+      timer: setTimeout(() => this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "stall"), HW_DECODE_FIRST_FRAME_MS),
+    };
+  }
+
+  private noteDecodedFrames(session: ActiveSession, sessionID: string, ffmpeg: ChildProcess, text: string): void {
+    const watch = session.hwDecodeWatch;
+    if (!watch || watch.ffmpeg !== ffmpeg) return;
+    // libavcodec logs this when VTDecompressionSessionCreate fails, then decodes
+    // in software with this spawn's -flags low_delay: one thread on a 12MP main.
+    if (text.includes("Failed setup for format videotoolbox")) {
+      this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "init");
+      return;
+    }
+    let frames = watch.frames;
+    for (const match of text.matchAll(/^frame=(\d+)$/gm)) frames = Math.max(frames, Number(match[1]));
+    if (frames === watch.frames) return;
+    watch.frames = frames;
+    clearTimeout(watch.timer);
+    watch.timer = setTimeout(() => this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "stall"), HW_DECODE_STALL_MS);
+  }
+
+  private clearHardwareDecodeWatch(session: ActiveSession): void {
+    if (session.hwDecodeWatch) clearTimeout(session.hwDecodeWatch.timer);
+    delete session.hwDecodeWatch;
+  }
+
+  /**
+   * Respawn a watched VideoToolbox session with software decode. A decoder
+   * that fails picture by picture sends nothing and never exits, so a stall
+   * counts. An exit counts only before the first picture. Returns false when
+   * `ffmpeg` is not the session's watched spawn.
+   */
+  private fallBackToSoftwareDecode(
+    session: ActiveSession,
+    sessionID: string,
+    ffmpeg: ChildProcess,
+    reason: "exit" | "stall" | "init",
+  ): boolean {
+    const watch = session.hwDecodeWatch;
+    if (!watch || watch.ffmpeg !== ffmpeg || session.ended || session.ffmpeg !== ffmpeg) return false;
+    if (reason === "exit" && watch.frames > 0) return false;
+    const state = session.stateMachine.getState();
+    if (state.tag !== "STREAMING") return false;
+    this.clearHardwareDecodeWatch(session);
+    this.hardwareDecodeBlockedUntil = Date.now() + HW_DECODE_COOLDOWN_MS;
+    const { hwDecode: _failed, sourceSize: _size, ...software } = state.streaming.liveInput;
+    const outcome = { exit: "exited", stall: "stalled", init: "failed to open" }[reason];
+    this.logLine(`VideoToolbox decode ${outcome} after ${watch.frames} frames — respawning with software decode`);
+    emitTelemetry(this.cameraName, "live_decode_fallback", { sessionId: sessionID, reason, frames: watch.frames });
+    delete session.ffmpeg;
+    if (reason !== "exit") ffmpeg.kill("SIGKILL");
+    this.spawnLiveForReconfigure(sessionID, session, software, "fallback");
+    return true;
+  }
+
   private beginRtcpAfterFirstFrame(
     session: ActiveSession,
     sessionID: string,
-    spawn: "start" | "reconfigure",
+    spawn: LiveSpawn,
   ): void {
     if (this.sessions.get(sessionID) !== session) return;
     this.recordRtcpAfterFirstFrame(session);
@@ -1130,6 +1319,9 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
   ): void {
     this.logLine(`ffmpeg exited code=${code} signal=${signal}`);
     if (session.ended || session.ffmpeg !== ffmpeg) return;
+    if (this.ffmpegExitNotifiesHomeKit(code, signal) && this.fallBackToSoftwareDecode(session, sessionID, ffmpeg, "exit")) {
+      return;
+    }
     if (!acknowledged()) {
       session.exited = true;
       answer(new Error(`ffmpeg exited code=${code} signal=${signal}`));
@@ -1153,6 +1345,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     if (!session || session.ended) return false;
     session.ended = true;
     this.recordRtcpAfterFirstFrame(session);
+    this.clearHardwareDecodeWatch(session);
     if (session.noRtcpConsumerTimer) {
       clearTimeout(session.noRtcpConsumerTimer);
       delete session.noRtcpConsumerTimer;

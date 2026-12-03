@@ -12,7 +12,7 @@ import { warnShortPasswords } from "./reolink.js";
 import { loadArgusConfig, type ArgusConfig, type CameraConfig } from "./config.js";
 import { buildGo2RtcStreamNames } from "./go2rtc.js";
 import { startGo2Rtc, type Go2RtcSupervisor } from "./go2rtc-supervisor.js";
-import { createCameraAccessory, getHapBindAddress } from "./homekit.js";
+import { createCameraAccessory, getHapBindAddress, liveHardwareDecode } from "./homekit.js";
 import { subServesUpTo } from "./homekit/session-policy.js";
 import { MotionMonitor, writeMotionPollError, type MotionEdge } from "./motion.js";
 import { parseJpegDimensions, SnapshotCache } from "./snapshot-cache.js";
@@ -143,7 +143,10 @@ export async function startArgusServer(
       // (needs the probed resolution; macOS Home kills mismatched copy sessions).
       const videoMode =
         process.env.ARGUS_LIVE_COPY === "1" && liveResolution ? "copy" : "transcode";
-      const fullScreenSource = mainStreamUrl ? `main above ${subServesUpTo(liveResolution?.width)} wide` : "sub";
+      const hardwareDecode = mainStreamUrl ? liveHardwareDecode() : undefined;
+      const fullScreenSource = mainStreamUrl
+        ? `main above ${subServesUpTo(liveResolution?.width)} wide, ${hardwareDecode ? "VideoToolbox decode above 2560x1920" : "software decode"}, ultrafast libx264 on those mains`
+        : "sub";
       process.stdout.write(
         `[argus ${camera.name}] live mode: ${videoMode}${videoMode === "transcode" ? ` (full-screen source: ${fullScreenSource})` : ""}\n`,
       );
@@ -156,6 +159,8 @@ export async function startArgusServer(
         // cache polls — the 640-wide sub stills read as "pixelated" on the grid.
         snapshotProfile: "main",
         ...(mainStreamUrl ? { mainStreamUrl } : {}),
+        ...(hardwareDecode ? { hardwareDecode } : {}),
+        ...(mainStreamUrl ? { encodeFallback: true } : {}),
         ...(liveResolution ? { liveResolution } : {}),
       });
       setMotionByCamera.set(camera.name, setMotion);

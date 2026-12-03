@@ -40,12 +40,57 @@ export interface LiveVideoFilterInput extends AspectScaleFilterInput {
 /**
  * Drop decoded frames until the first keyframe, then keep every frame.
  * `key` is 1 on that frame. `st` and `ld` remember it. Escaped commas keep
- * the expression in one filter. The kept frame stays on the source clock.
+ * the expression in one filter.
  */
 export const MAIN_KEYFRAME_GATE = "select=if(eq(key\\,1)\\,st(1\\,1)\\,ld(1))";
+
+/**
+ * Start the video clock at the first kept frame. On the source clock that
+ * frame sits up to a GOP (4s on the NVR) into the session, and every RTP
+ * timestamp then leads the sender report by that wait. With an audio track in
+ * the input, `-r` also fills the wait with duplicates sent in one burst.
+ */
+export const MAIN_CLOCK_START = "setpts=PTS-STARTPTS";
 
 export function buildLiveVideoFilter(input: LiveVideoFilterInput): string {
   const scale = buildAspectScaleFilter(input);
   if (!input.holdForKeyframe) return scale;
-  return `${MAIN_KEYFRAME_GATE},${scale}`;
+  return `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`;
+}
+
+export interface PixelSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Largest even width and height that fit inside the box and keep the source
+ * aspect. scale_vt has no aspect option, so the caller computes the size.
+ * 4512x2512 into 1280x720 is 1280x712. 3840x2160 into 1280x720 is 1280x720.
+ */
+export function fitEvenInside(source: PixelSize, box: PixelSize): PixelSize {
+  const widthLimited = source.width * box.height >= source.height * box.width;
+  if (widthLimited) {
+    const width = box.width - (box.width % 2);
+    const raw = Math.floor((source.height * width) / source.width);
+    return { width, height: raw - (raw % 2) };
+  }
+  const height = box.height - (box.height % 2);
+  const raw = Math.floor((source.width * height) / source.height);
+  return { width: raw - (raw % 2), height };
+}
+
+export interface VideotoolboxDownloadFilterInput {
+  source: PixelSize;
+  width: number;
+  height: number;
+  holdForKeyframe?: boolean;
+}
+
+/** VideoToolbox frames down to yuv420p inside the HomeKit box. ffmpeg-homebridge 8.0 rejects hwaccel output format `videotoolbox`. */
+export function buildVideotoolboxDownloadFilter(input: VideotoolboxDownloadFilterInput): string {
+  const fitted = fitEvenInside(input.source, { width: input.width, height: input.height });
+  const scale = `scale_vt=w=${fitted.width}:h=${fitted.height},hwdownload,format=nv12,pad=${input.width}:${input.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`;
+  if (!input.holdForKeyframe) return scale;
+  return `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`;
 }

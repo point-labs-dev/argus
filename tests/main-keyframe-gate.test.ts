@@ -12,7 +12,7 @@ import {
   buildLiveFfmpegArgs,
   type LiveFfmpegInput,
 } from "../src/homekit.js";
-import { buildAspectScaleFilter, MAIN_KEYFRAME_GATE } from "../src/video-filter.js";
+import { buildAspectScaleFilter, MAIN_CLOCK_START, MAIN_KEYFRAME_GATE } from "../src/video-filter.js";
 import { sliceAfterFirstVcl } from "./helpers/annexb.js";
 
 const RATE = 20;
@@ -76,16 +76,17 @@ describe("MAIN keyframe gate", () => {
     const scale = buildAspectScaleFilter({ width: 640, height: 360, aspect: "16:9", fit: "pad" });
     expect(videoFilter({})).toBe(scale);
     expect(videoFilter({ tier: "sub" })).toBe(scale);
-    expect(videoFilter({ tier: "main" })).toBe(`${MAIN_KEYFRAME_GATE},${scale}`);
-    expect(MAIN_KEYFRAME_GATE).not.toContain("setpts");
+    expect(videoFilter({ tier: "main" })).toBe(`${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${scale}`);
 
     const wide = buildAspectScaleFilter({ width: 854, height: 480, aspect: "16:9", fit: "pad" });
     expect(videoFilter({ tier: "sub", width: 854, height: 480 })).toBe(wide);
-    expect(videoFilter({ tier: "main", width: 854, height: 480 })).toBe(`${MAIN_KEYFRAME_GATE},${wide}`);
+    expect(videoFilter({ tier: "main", width: 854, height: 480 })).toBe(`${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${wide}`);
 
     const crop = buildAspectScaleFilter({ width: 640, height: 480, aspect: "4:3", fit: "crop" });
     expect(videoFilter({ tier: "sub", aspect: "4:3", width: 640, height: 480 })).toBe(crop);
-    expect(videoFilter({ tier: "main", aspect: "4:3", width: 640, height: 480 })).toBe(`${MAIN_KEYFRAME_GATE},${crop}`);
+    expect(videoFilter({ tier: "main", aspect: "4:3", width: 640, height: 480 })).toBe(
+      `${MAIN_KEYFRAME_GATE},${MAIN_CLOCK_START},${crop}`,
+    );
 
     const copy = buildLiveFfmpegArgs(input({ tier: "main", videoMode: "copy" }));
     expect(copy.join(" ")).not.toContain("select=");
@@ -192,7 +193,7 @@ function assertHeld(ungated: FrameStats, gated: FrameStats): void {
   const dropped = ungated.sats.length - gated.sats.length;
   expect(dropped).toBeGreaterThanOrEqual(0);
   expect(dropped).toBeLessThan(GOP_FRAMES);
-  expect(gated.pts[0]).toBeLessThanOrEqual(GOP_SECONDS);
+  expect(gated.pts[0]).toBe(0);
   if ((ungated.sats[0] ?? CLEAN_SAT) < CLEAN_SAT / 2) {
     const firstClean = ungated.sats.findIndex((value) => value >= CLEAN_SAT);
     const lead = ungated.sats.slice(0, Math.max(firstClean, 0));
@@ -200,7 +201,6 @@ function assertHeld(ungated: FrameStats, gated: FrameStats): void {
     expect(firstClean, detail).toBeGreaterThan(0);
     expect(Math.max(...lead), detail).toBeLessThan(CLEAN_SAT / 2);
     expect(dropped, detail).toBe(firstClean);
-    expect(gated.pts[0]).toBeGreaterThan(0);
     return;
   }
   expect(dropped).toBe(0);
@@ -329,18 +329,19 @@ describe("MAIN keyframe gate pictures", () => {
   });
 
   it("drops every picture before the first keyframe when the decoder emits them", () => {
-    expect(allUngated.pts[0]).toBe(0);
-    expect(allGated.sats.length).toBeLessThan(allUngated.sats.length);
-    expect(allGated.pts[0]).toBeGreaterThan(0);
-    expect(allGated.pts[0]).toBeLessThanOrEqual(GOP_SECONDS);
+    const withheld = allUngated.sats.length - allGated.sats.length;
+    expect(withheld).toBeGreaterThan(0);
+    expect(withheld).toBeLessThanOrEqual(GOP_FRAMES);
+    expect(allGated.pts[0]).toBe(0);
     expect(allGated.sats[0]).toBeGreaterThanOrEqual(CLEAN_SAT);
     expect(Math.min(...allGated.sats)).toBeGreaterThanOrEqual(CLEAN_SAT);
   });
 
   it("withholds fewer than one 4s NVR GOP on a mid-GOP MAIN join", () => {
-    expect(nvrAllUngated.pts[0]).toBe(0);
-    expect(nvrAllGated.pts[0]).toBeGreaterThan(GOP_SECONDS);
-    expect(nvrAllGated.pts[0]).toBeLessThanOrEqual(NVR_GOP_SECONDS);
+    const withheld = nvrAllUngated.sats.length - nvrAllGated.sats.length;
+    expect(withheld).toBeGreaterThan(GOP_FRAMES);
+    expect(withheld).toBeLessThanOrEqual(RATE * NVR_GOP_SECONDS);
+    expect(nvrAllGated.pts[0]).toBe(0);
     expect(Math.min(...nvrAllGated.sats)).toBeGreaterThanOrEqual(CLEAN_SAT);
     expect(nvrGated.sats[0]).toBeGreaterThanOrEqual(CLEAN_SAT);
     expect(Math.min(...nvrGated.sats)).toBeGreaterThanOrEqual(CLEAN_SAT);
