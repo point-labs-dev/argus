@@ -428,10 +428,10 @@ describe("ArgusStreamingDelegate", () => {
     expect(args.join(" ")).toContain("-c:v libx264");
     // Firmware 1.3.13: defensive resolution clamp caps 1280x720 request → 854x480 encode
     expect(args.join(" ")).toContain("scale=854:480:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=854:480");
-    // 1.3.14: LAN floors restored (PRIMARY QUALITY FIX) — 299k ask → 600k serving at 854×480
-    expect(args.join(" ")).toContain("-b:v 600k");
-    expect(args.join(" ")).toContain("-bufsize 1200k");
-    expect(args.join(" ")).toContain("-maxrate 600k");
+    // The floor follows the 1280x720 ask, not the 854x480 encode: 299k ask → 2000k
+    expect(args.join(" ")).toContain("-b:v 2000k");
+    expect(args.join(" ")).toContain("-bufsize 4000k");
+    expect(args.join(" ")).toContain("-maxrate 2000k");
     // FFmpeg must encrypt with the CONTROLLER's key from the request (not a
     // generated one), or the device can't decrypt — the forever-spinner bug.
     const expectedVideoSrtp = Buffer.concat([Buffer.alloc(16, 1), Buffer.alloc(14, 2)]).toString("base64");
