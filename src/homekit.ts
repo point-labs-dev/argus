@@ -184,6 +184,8 @@ export interface LiveFfmpegInput {
   sourceSize?: { width: number; height: number };
   /** Big-main libx264. ultrafast, with the VBV ceiling in libx264EncodeArgs. */
   softwareEncode?: "ultrafast";
+  addressFamily?: "ipv4" | "ipv6";
+  vbvCeiling?: boolean;
   audio: {
       port: number;
       localRtcpPort: number;
