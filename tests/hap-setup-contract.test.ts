@@ -363,6 +363,7 @@ describe("HAP setup contract", () => {
     expect(
       machine.prepare({
         targetAddress: "10.0.0.1",
+        addressFamily: "ipv4",
         video: { port: 1, localRtcpPort: 2, ssrc: 3, srtpParams: "v" },
         audio: { port: 4, localRtcpPort: 5, ssrc: 6, srtpParams: "a" },
       }),

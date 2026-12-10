@@ -368,7 +368,7 @@ describe("cellular quick view", () => {
     );
     const logs = stderrLines();
     try {
-      const error = await new Promise<Error | undefined>((resolve) => {
+      const error = await new Promise<unknown>((resolve) => {
         delegate.handleSnapshotRequest({ width: 640, height: 480 } as never, (err) => resolve(err));
       });
       expect(error).toBeInstanceOf(Error);

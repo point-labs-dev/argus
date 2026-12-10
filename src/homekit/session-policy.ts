@@ -34,6 +34,8 @@ export interface SessionPolicy {
   };
   /** Explanation of decisions (debugging, visible to agents). */
   readonly reasoning: string;
+  /** Hub-listed session. The encoder applies the VBV ceiling to this bitrate. */
+  readonly vbvCeiling: boolean;
 }
 
 export interface SessionPlan {
@@ -135,6 +137,7 @@ export class SessionPolicyEngine {
         streamUrl,
         tier,
       },
+      vbvCeiling: isHubRelay,
       reasoning: "", // Will be set below
     };
 
