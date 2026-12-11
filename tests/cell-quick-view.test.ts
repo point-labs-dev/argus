@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { networkInterfaces } from "node:os";
 import { AudioStreamingCodecType } from "hap-nodejs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,7 +25,6 @@ import { SnapshotCache } from "../src/snapshot-cache.js";
 
 const HUB = "10.0.0.15";
 const GLOBAL_V6 = "2001:db8::abcd";
-const LINK_LOCAL = "fe80::1234%en0";
 
 function liveInput(overrides: Partial<LiveFfmpegInput> = {}): LiveFfmpegInput {
   const input: LiveFfmpegInput = {
@@ -174,6 +175,45 @@ function lineWith(text: string, marker: string): string {
   return found ?? "";
 }
 
+function ffmpegOnPath(): boolean {
+  const probe = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" });
+  return probe.error === undefined && probe.status === 0;
+}
+
+function linkLocalOnThisHost(): { host: string; zone: string } | undefined {
+  for (const [zone, addresses] of Object.entries(networkInterfaces())) {
+    for (const address of addresses ?? []) {
+      if (address.family === "IPv6" && address.address.toLowerCase().startsWith("fe80:")) {
+        const host = address.address.split("%")[0];
+        if (host) return { host, zone };
+      }
+    }
+  }
+  return undefined;
+}
+
+function ffmpegAccepts(url: string): { status: number | null; stderr: string } {
+  const params = Buffer.alloc(30, 7).toString("base64");
+  const result = spawnSync(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-nostdin",
+      "-f", "lavfi",
+      "-i", "sine=frequency=440:sample_rate=8000:duration=0.2",
+      "-c:a", "pcm_mulaw",
+      "-f", "rtp",
+      "-srtp_out_suite", "AES_CM_128_HMAC_SHA1_80",
+      "-srtp_out_params", params,
+      url,
+    ],
+    { encoding: "utf8", timeout: 8000 },
+  );
+  return { status: result.status, stderr: result.stderr ?? "" };
+}
+
 describe("cellular quick view", () => {
   const previousHubs = process.env.ARGUS_HUB_ADDRESSES;
 
@@ -199,20 +239,62 @@ describe("cellular quick view", () => {
     expect(args.join(" ")).not.toContain("pkt_size=1316");
   });
 
-  it("brackets a link-local target and encodes its zone id once", () => {
-    const raw = buildLiveFfmpegArgs(liveInput({
-      targetAddress: LINK_LOCAL,
-      addressFamily: "ipv6",
-      video: { ...liveInput().video, mtu: 1228 },
-    }));
-    expect(videoUrl(raw)).toBe("srtp://[fe80::1234%25en0]:50000?rtcpport=50000&pkt_size=1166");
+  it("ffmpeg accepts the link-local SRTP URL it builds", (ctx) => {
+    if (!ffmpegOnPath()) {
+      ctx.skip("ffmpeg is not on PATH");
+      return;
+    }
+    const link = linkLocalOnThisHost();
+    expect(link, "no fe80 address on this host").toBeDefined();
+    if (!link) return;
 
-    const already = buildLiveFfmpegArgs(liveInput({
-      targetAddress: "fe80::1234%25en0",
+    const fromRaw = videoUrl(buildLiveFfmpegArgs(liveInput({
+      targetAddress: `${link.host}%${link.zone}`,
       addressFamily: "ipv6",
       video: { ...liveInput().video, mtu: 1228 },
-    }));
-    expect(videoUrl(already)).toBe("srtp://[fe80::1234%25en0]:50000?rtcpport=50000&pkt_size=1166");
+    })));
+    const fromEncoded = videoUrl(buildLiveFfmpegArgs(liveInput({
+      targetAddress: `${link.host}%25${link.zone}`,
+      addressFamily: "ipv6",
+      video: { ...liveInput().video, mtu: 1228 },
+    })));
+
+    for (const url of [fromRaw, fromEncoded]) {
+      expect(url).toContain(`%${link.zone}`);
+      expect(url).not.toContain("%25");
+      expect(url).toContain("pkt_size=1166");
+      const opened = ffmpegAccepts(url);
+      expect(opened.status, opened.stderr).toBe(0);
+      expect(opened.stderr).not.toContain("Error opening output");
+    }
+  });
+
+  it("masks an IPv4-mapped IPv6 target to the last octet", async () => {
+    const logs = stderrLines();
+    const delegate = new ArgusStreamingDelegate(
+      "Backyard Left",
+      "rtsp://127.0.0.1:8554/backyard-left-sub",
+      cacheWith(Buffer.from([0xff, 0xd8])),
+      { aspect: "16:9", spawnFn: fakeSpawn() },
+    );
+    try {
+      await prepareAndStart(delegate, {
+        sessionID: "mapped-1",
+        targetAddress: "::ffff:10.0.0.15",
+        addressVersion: "ipv6",
+        width: 854,
+        height: 480,
+        maxBitrate: 132,
+        mtu: 1228,
+      });
+      const setup = lineWith(logs.text(), "session setup");
+      expect(setup).toContain("target=x.x.x.15");
+      expect(setup).not.toContain("10.0.0.15");
+      expect(setup).not.toContain("::ffff");
+    } finally {
+      delegate.handleStreamRequest({ type: "stop", sessionID: "mapped-1" } as never, () => {});
+      logs.restore();
+    }
   });
 
   it("keeps pkt_size 1316 when the negotiated MTU is 1378", () => {
