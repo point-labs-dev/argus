@@ -277,7 +277,8 @@ function formatSrtpHost(address: string, family: LiveFfmpegInput["addressFamily"
     zone = host.slice(rawZone + 1);
     host = host.slice(0, rawZone);
   }
-  const withZone = /^fe80:/i.test(host) && zone ? `${host}%25${zone}` : host;
+  // %25 makes ffmpeg call getaddrinfo("fe80"). The zone id is the raw interface name.
+  const withZone = /^fe80:/i.test(host) && zone ? `${host}%${zone}` : host;
   return `[${withZone}]`;
 }
 
@@ -293,15 +294,20 @@ function srtpUrl(
   return `srtp://${host}:${port}?rtcpport=${port}&pkt_size=${pktSize}${local}`;
 }
 
+function maskOctets(ipv4: string): string {
+  const octets = ipv4.split(".");
+  return `x.x.x.${octets.length === 4 ? octets[3] : "0"}`;
+}
+
 function maskAddress(address: string): string {
-  const bare = address.replace(/^\[|\]$/g, "");
+  const bare = (address.replace(/^\[|\]$/g, "").split("%")[0] ?? "");
+  const mapped = bare.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (mapped?.[1]) return maskOctets(mapped[1]);
   if (bare.includes(":")) {
-    const host = bare.split("%")[0] ?? "";
-    const groups = host.split(":").filter((group) => group.length > 0);
+    const groups = bare.split(":").filter((group) => group.length > 0);
     return groups[groups.length - 1] ?? "0";
   }
-  const octets = bare.split(".");
-  return `x.x.x.${octets.length === 4 ? octets[3] : "0"}`;
+  return maskOctets(bare);
 }
 
 /**
