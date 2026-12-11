@@ -20,6 +20,7 @@ export type SessionState =
 
 export interface PreparedData {
   targetAddress: string;
+  addressFamily: "ipv4" | "ipv6";
   video: {
     port: number;
     localRtcpPort: number;

@@ -184,6 +184,8 @@ export interface LiveFfmpegInput {
   sourceSize?: { width: number; height: number };
   /** Big-main libx264. ultrafast, with the VBV ceiling in libx264EncodeArgs. */
   softwareEncode?: "ultrafast";
+  addressFamily?: "ipv4" | "ipv6";
+  vbvCeiling?: boolean;
   audio: {
       port: number;
       localRtcpPort: number;
@@ -215,6 +217,7 @@ export function libx264EncodeArgs(
   hiResSession: boolean,
   softwareEncode: LiveFfmpegInput["softwareEncode"],
   keyframeArgs: string[],
+  rateCeiling = false,
 ): string[] {
   return [
     "-c:v", "libx264",
@@ -228,7 +231,7 @@ export function libx264EncodeArgs(
     "-vf", videoFilter,
     "-bf", "0",
     ...keyframeArgs,
-    ...vbvRateArgs(video.maxBitrateKbps, softwareEncode === "ultrafast"),
+    ...vbvRateArgs(video.maxBitrateKbps, softwareEncode === "ultrafast" || rateCeiling),
     "-bsf:v", "dump_extra=freq=keyframe",
   ];
 }
@@ -251,6 +254,60 @@ export function effectiveBitrateKbps(width: number, height: number, negotiatedKb
     pixels >= 1280 * 720 ? 2000 :
     pixels >= 640 * 360 ? 600 : 300;
   return Math.max(negotiatedKbps, floor);
+}
+
+function datagramType(family: LiveFfmpegInput["addressFamily"]): "udp4" | "udp6" {
+  return family === "ipv6" ? "udp6" : "udp4";
+}
+
+function videoPacketSize(mtu: number): number {
+  return mtu - 62;
+}
+
+function formatSrtpHost(address: string, family: LiveFfmpegInput["addressFamily"]): string {
+  if (family !== "ipv6") return address;
+  let host = address.startsWith("[") && address.endsWith("]") ? address.slice(1, -1) : address;
+  const encodedZone = host.indexOf("%25");
+  const rawZone = host.indexOf("%");
+  let zone: string | undefined;
+  if (encodedZone !== -1) {
+    zone = host.slice(encodedZone + 3);
+    host = host.slice(0, encodedZone);
+  } else if (rawZone !== -1) {
+    zone = host.slice(rawZone + 1);
+    host = host.slice(0, rawZone);
+  }
+  // %25 makes ffmpeg call getaddrinfo("fe80"). The zone id is the raw interface name.
+  const withZone = /^fe80:/i.test(host) && zone ? `${host}%${zone}` : host;
+  return `[${withZone}]`;
+}
+
+function srtpUrl(
+  address: string,
+  port: number,
+  family: LiveFfmpegInput["addressFamily"],
+  pktSize: number,
+  localAddress?: string,
+): string {
+  const host = formatSrtpHost(address, family);
+  const local = family !== "ipv6" && localAddress ? `&localaddr=${localAddress}` : "";
+  return `srtp://${host}:${port}?rtcpport=${port}&pkt_size=${pktSize}${local}`;
+}
+
+function maskOctets(ipv4: string): string {
+  const octets = ipv4.split(".");
+  return `x.x.x.${octets.length === 4 ? octets[3] : "0"}`;
+}
+
+function maskAddress(address: string): string {
+  const bare = (address.replace(/^\[|\]$/g, "").split("%")[0] ?? "");
+  const mapped = bare.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (mapped?.[1]) return maskOctets(mapped[1]);
+  if (bare.includes(":")) {
+    const groups = bare.split(":").filter((group) => group.length > 0);
+    return groups[groups.length - 1] ?? "0";
+  }
+  return maskOctets(bare);
 }
 
 /**
@@ -322,7 +379,14 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
   const videoCodecArgs =
     videoMode === "copy"
       ? ["-c:v", "copy"]
-      : libx264EncodeArgs(video, videoFilter, hiResSession, input.softwareEncode, keyframeArgs);
+      : libx264EncodeArgs(
+          video,
+          videoFilter,
+          hiResSession,
+          input.softwareEncode,
+          keyframeArgs,
+          input.vbvCeiling === true,
+        );
 
   // Cap RTSP stream analysis: FFmpeg's default ~5s runs past HomeKit's stream-start
   // window (spinner → "No Response"). REDUCED to 50ms (from 100ms, originally 200ms):
@@ -387,8 +451,8 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
     // matches camera-ffmpeg: NO localrtpport/localrtcpport (ffmpeg picks source).
     // PRIMARY: Node dgram binds video.localRtcpPort for return RTCP (spawnLive).
     // Belt-and-suspenders: localaddr pins egress to HAP-advertised IP (dual-NIC safety).
-    // pkt_size: camera-ffmpeg default 1316; firmware 1.3.5 matches ecosystem.
-    `srtp://${targetAddress}:${video.port}?rtcpport=${video.port}&pkt_size=1316${localAddress ? `&localaddr=${localAddress}` : ""}`,
+    // pkt_size is the negotiated MTU minus the 62-byte RTP/SRTP overhead. 1378 gives 1316. 1228 gives 1166.
+    srtpUrl(targetAddress, video.port, input.addressFamily, videoPacketSize(video.mtu), localAddress),
   ];
 
   if (!includeAudio) {
@@ -432,8 +496,7 @@ export function buildLiveFfmpegArgs(input: LiveFfmpegInput, includeAudio = true)
     "-f", "rtp",
     "-srtp_out_suite", "AES_CM_128_HMAC_SHA1_80",
     "-srtp_out_params", audio.srtpParams,
-    // Same SRTP pattern as video (clean URL + localaddr + Node return-bind)
-    `srtp://${targetAddress}:${audio.port}?rtcpport=${audio.port}&pkt_size=188${localAddress ? `&localaddr=${localAddress}` : ""}`,
+    srtpUrl(targetAddress, audio.port, input.addressFamily, 188, localAddress),
   ];
 }
 
@@ -466,11 +529,12 @@ export function resolveSrtpTargetAddress(
  * audio reservation the just-freed video port, and spawnLive then bound the
  * same port twice (EADDRINUSE — which, unhandled, killed the process).
  */
-async function reserveUdpPorts(count: number): Promise<number[]> {
+async function reserveUdpPorts(count: number, family: LiveFfmpegInput["addressFamily"] = "ipv4"): Promise<number[]> {
+  const type = datagramType(family);
   const sockets = await Promise.all(
     Array.from({ length: count }, () => {
       return new Promise<ReturnType<typeof createSocket>>((resolve, reject) => {
-        const socket = createSocket("udp4");
+        const socket = createSocket(type);
         socket.once("error", reject);
         socket.bind(0, () => resolve(socket));
       });
@@ -704,11 +768,22 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     }
   }
 
-  public handleSnapshotRequest(_request: SnapshotRequest, callback: SnapshotRequestCallback): void {
+  public handleSnapshotRequest(request: SnapshotRequest, callback: SnapshotRequestCallback): void {
+    const started = Date.now();
+    const size = `${request.width}x${request.height}`;
+    const logSnapshot = (bytes: number): void => {
+      this.logLine(`snapshot camera=${this.cameraName} size=${size} duration=${Date.now() - started}ms bytes=${bytes}`);
+    };
     this.snapshots
       .getOrRefresh(this.cameraName, this.snapshotProfile)
-      .then((snapshot) => callback(undefined, snapshot.buffer))
-      .catch((error: unknown) => callback(error instanceof Error ? error : new Error(String(error))));
+      .then((snapshot) => {
+        logSnapshot(snapshot.buffer.length);
+        callback(undefined, snapshot.buffer);
+      })
+      .catch((error: unknown) => {
+        logSnapshot(0);
+        callback(error instanceof Error ? error : new Error(String(error)));
+      });
   }
 
   public prepareStream(request: PrepareStreamRequest, callback: PrepareStreamCallback): void {
@@ -755,7 +830,8 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     try {
       const videoSsrc = randomBytes(4).readUInt32BE(0) >>> 1;
       const audioSsrc = randomBytes(4).readUInt32BE(0) >>> 1;
-      const [videoRtcp, audioRtcp] = (await reserveUdpPorts(2)) as [number, number];
+      const addressFamily = request.addressVersion === "ipv6" ? "ipv6" : "ipv4";
+      const [videoRtcp, audioRtcp] = (await reserveUdpPorts(2, addressFamily)) as [number, number];
       
       // Encrypt outbound with the controller's own key material (from the request),
       // and echo it back in the response. Generating fresh keys here is the classic
@@ -765,6 +841,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
 
       const preparedData: PreparedData = {
         targetAddress: request.targetAddress,
+        addressFamily,
         video: { port: request.video.port, localRtcpPort: videoRtcp, ssrc: videoSsrc, srtpParams: videoSrtpParams },
         audio: { port: request.audio.port, localRtcpPort: audioRtcp, ssrc: audioSsrc, srtpParams: audioSrtpParams },
       };
@@ -861,6 +938,7 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
 
     const next = this.withHardware({
       ...liveInput,
+      vbvCeiling: plan.policy.vbvCeiling,
       inputUrl: plan.policy.source.streamUrl,
       sourceTier: plan.policy.source.tier,
       video: {
@@ -990,11 +1068,18 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
         audioLog,
     );
     this.logLine(`Policy: ${plan.policy.reasoning}`);
+    this.logLine(
+      `session setup camera=${this.cameraName} family=${prepared.addressFamily} mtu=${request.video.mtu} ` +
+        `asked=${request.video.width}x${request.video.height}@${request.video.max_bit_rate}k ` +
+        `policy=${plan.policy.reasoning} target=${maskAddress(prepared.targetAddress)}`,
+    );
 
     const liveInputBase = {
       inputUrl: plan.policy.source.streamUrl,
       sourceTier: plan.policy.source.tier,
       targetAddress: prepared.targetAddress,
+      addressFamily: prepared.addressFamily,
+      vbvCeiling: plan.policy.vbvCeiling,
       videoMode: this.videoMode,
       aspect: this.aspect,
       video: {
@@ -1047,15 +1132,17 @@ export class ArgusStreamingDelegate implements CameraStreamingDelegate {
     session.exited = false;
     emitTiming({ stage: "live_ffmpeg_spawn", camera: this.cameraName, sessionId: sessionID });
 
-    const videoSocket = createSocket("udp4");
+    const socketType = datagramType(liveInput.addressFamily);
+    const rtcpBind = liveInput.addressFamily === "ipv6" ? undefined : this.bindAddress;
+    const videoSocket = createSocket(socketType);
     const videoReturnSocket = new ObservableRtcpSocket(videoSocket, "video", log);
-    videoReturnSocket.bind(liveInput.video.localRtcpPort, this.bindAddress);
+    videoReturnSocket.bind(liveInput.video.localRtcpPort, rtcpBind);
 
     let audioReturnSocket: ObservableRtcpSocket | undefined;
     if (this.includeAudio) {
-      const audioSocket = createSocket("udp4");
+      const audioSocket = createSocket(socketType);
       audioReturnSocket = new ObservableRtcpSocket(audioSocket, "audio", log);
-      audioReturnSocket.bind(liveInput.audio.localRtcpPort, this.bindAddress);
+      audioReturnSocket.bind(liveInput.audio.localRtcpPort, rtcpBind);
     }
 
     // Transition state machine to STREAMING
