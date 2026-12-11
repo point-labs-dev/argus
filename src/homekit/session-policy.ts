@@ -118,11 +118,11 @@ export class SessionPolicyEngine {
       ? request.height
       : Math.min(request.height, Math.round((this.config.capWidth / 16) * 9));
 
-    // Bitrate: apply floors unless controller is a hub relay
+    // Bitrate floor reads the PRE-CAP ask, like source selection; the cap shrinks only the frame
     const isHubRelay = this.config.hubAddresses.includes(request.controllerAddress);
     const shouldFloor = this.config.bitrateFloors && !isHubRelay;
     const bitrateKbps = shouldFloor
-      ? this.applyBitrateFloor(capWidth, capHeight, request.bitrateKbps)
+      ? this.applyBitrateFloor(request.width, request.height, request.bitrateKbps)
       : request.bitrateKbps;
 
     // Build policy object first, then add reasoning
